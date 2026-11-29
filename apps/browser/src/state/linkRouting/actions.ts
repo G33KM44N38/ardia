@@ -7,7 +7,7 @@ import type { AdoptId, NewTabTarget } from "../browser/types";
 import { openAtNewTabTarget } from "../omnibox/newTabBar";
 import { isRegularWindow, isSmall, mainWindowFor } from "../windows/small";
 import { adoptOf, navigationOf } from "../tabs/pageSession";
-import { gateOpening, settleOpening, type OpeningContext, type OpeningVia } from "../tabs/openingGate";
+import { gateOpening, settleOpening, type OpeningContext } from "../tabs/openingGate";
 import { pageLinkRoutes, placeLinkFromProfile } from "./placement";
 
 const store = () => useBrowser.getState();
@@ -19,7 +19,7 @@ export type RoutedOpen = {
   adoptId?: AdoptId;
   pointer?: [number, number];
   gated?: boolean;
-  via?: OpeningVia;
+  via?: OpeningContext["via"];
 };
 
 export function openAtPlacement(placement: LinkPlacement, open: RoutedOpen): string | undefined {
@@ -135,5 +135,5 @@ export function startLinkRouting() {
     });
   };
   sync();
-  useBrowser.subscribe(sync);
+  useBrowser.subscribeTo(["settings", "profiles", "groups", "parkedPins", "windows", "windowOrder", "ui"], sync);
 }

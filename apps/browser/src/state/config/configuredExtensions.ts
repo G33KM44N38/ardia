@@ -5,7 +5,7 @@ import { singleFlight } from "../../lib/singleFlight";
 import { useBrowser } from "../browser/store";
 import { openedEngineProfiles, onProfilesOpened } from "../profiles/profileLoading";
 import { isQuitting } from "../app/quit";
-import { capture } from "../telemetry/client";
+import { capture, consentToken, type ConsentToken } from "../telemetry/client";
 
 const RETRY_MS = 1000;
 const LATE_POLL_MS = 15_000;
@@ -25,13 +25,14 @@ const progress = new Map<string, Progress>();
 const attempted = new Map<string, number>();
 const keyOf = (profile: string, id: string) => JSON.stringify([profile, id]);
 
-function failed(key: string, problem: string, outcome: string) {
+function failed(key: string, problem: string, outcome: string, consent: ConsentToken | null) {
   if (problems.get(key) === problem) return;
   problems.set(key, problem);
-  capture("configured_extensions", { outcome, count: 1 });
+  capture("configured_extensions", { outcome, count: 1 }, consent);
 }
 
 const reconcile = singleFlight(async (flight) => {
+  const consent = consentToken();
   if (!active || isQuitting() || desired === null) return;
   clearTimeout(timer);
   timer = undefined;
@@ -79,7 +80,7 @@ const reconcile = singleFlight(async (flight) => {
         const waiting = progress.get(readyKey) ?? { since: Date.now(), state: "not_ready" };
         progress.set(readyKey, waiting);
         if (Date.now() - waiting.since < READY_TIMEOUT_MS) nextPoll = Math.min(nextPoll, RETRY_MS);
-        else failed(readyKey, `config.json: extensions couldn't load because profile "${profile || "default"}" isn't ready`, "not_ready");
+        else failed(readyKey, `config.json: extensions couldn't load because profile "${profile || "default"}" isn't ready`, "not_ready", consent);
         continue;
       }
       attempted.set(profile, version);
@@ -88,25 +89,25 @@ const reconcile = singleFlight(async (flight) => {
       for (const { id, state } of result.results) {
         const key = keyOf(profile, id);
         const previous = progress.get(key);
-        if (previous?.state !== state) capture("configured_extensions", { outcome: state, count: 1 });
+        if (previous?.state !== state) capture("configured_extensions", { outcome: state, count: 1 }, consent);
         const next = { since: previous?.state === state ? previous.since : Date.now(), state };
         progress.set(key, next);
         if (state === "pending") {
           if (Date.now() - next.since < INSTALL_TIMEOUT_MS) nextPoll = Math.min(nextPoll, RETRY_MS);
           else {
-            if (!problems.has(key)) failed(key, `config.json: extension "${id}" in profile "${profile || "default"}" hasn't finished downloading after 60 seconds; check the connection and Chrome Web Store availability`, "timeout");
+            if (!problems.has(key)) failed(key, `config.json: extension "${id}" in profile "${profile || "default"}" hasn't finished downloading after 60 seconds; check the connection and Chrome Web Store availability`, "timeout", consent);
             nextPoll = Math.min(nextPoll, LATE_POLL_MS);
           }
         } else if (state === "kept" || state === "installed") problems.delete(key);
         else if (state === "queued") {
-          failed(key, `config.json: extension "${id}" in profile "${profile || "default"}" is waiting for a saved sync install; its settings and approval were preserved`, "queued");
+          failed(key, `config.json: extension "${id}" in profile "${profile || "default"}" is waiting for a saved sync install; its settings and approval were preserved`, "queued", consent);
           nextPoll = Math.min(nextPoll, LATE_POLL_MS);
-        } else failed(key, `config.json: extension "${id}" in profile "${profile || "default"}" couldn't be added (${state})`, "error");
+        } else failed(key, `config.json: extension "${id}" in profile "${profile || "default"}" couldn't be added (${state})`, "error", consent);
       }
     } catch (error) {
       if (!active || isQuitting() || version !== revision || !openedEngineProfiles(useBrowser.getState()).includes(profile)) continue;
       attempted.delete(profile);
-      failed(readyKey, `config.json: extensions for profile "${profile || "default"}": ${errorText(error)}`, "error");
+      failed(readyKey, `config.json: extensions for profile "${profile || "default"}": ${errorText(error)}`, "error", consent);
     }
   }
   if (active && version === revision) {
@@ -145,9 +146,7 @@ export function startConfiguredExtensions(onProblems: (problems: string[]) => vo
     () => sync.remove(),
     () => extensions.remove(),
     onProfilesOpened(() => void reconcile()),
-    useBrowser.subscribe((s, prev) => {
-      if (s.profiles !== prev.profiles) void reconcile();
-    }),
+    useBrowser.subscribeTo(["profiles"], () => void reconcile()),
   ];
   void reconcile();
 }

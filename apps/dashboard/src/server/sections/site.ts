@@ -1,4 +1,5 @@
 import { windowFor, type RangeKey } from "../../lib/range";
+import { UTC } from "../../lib/zone";
 import { num, query, str } from "../clickhouse";
 import { THRESHOLDS } from "../../lib/thresholds";
 import { MAC, PHONE, SITE, CLICK_SITE_EVENTS, bucket, compareStart, isCurrent, isPrevious, since, prop } from "../sql";
@@ -30,18 +31,22 @@ const CLICK_EVENTS = [
   ["release_notes_viewed", "Release notes"],
   ["notify_clicked", "Notify me"],
   ["discord_clicked", "Discord"],
+  ["donate_clicked", "Donate"],
+  ["sponsor_clicked", "Sponsor logo"],
   ["send_to_mac_clicked", "Send to my Mac"],
+  ["testflight_clicked", "iPhone TestFlight"],
+  ["android_apk_clicked", "Android APK"],
   ["demo_customize", "Demo: customize"],
   ["demo_setup_code_copied", "Demo: setup code copied"],
   ["bench_row_switched", "Bench row switched"],
 ] as const;
 
-export async function siteTraffic(range: RangeKey, signal?: AbortSignal) {
-  const w = windowFor(range);
+export async function siteTraffic(range: RangeKey, signal?: AbortSignal, zone = UTC) {
+  const w = windowFor(range, zone);
   const cur = isCurrent(w);
   const prev = isPrevious(w);
   const rows = await query(
-    `SELECT ${bucket(w.step)} AS b,
+    `SELECT ${bucket(w)} AS b,
        uniqIf(distinct_id, ${cur}), countIf(${cur}), uniqIf(distinct_id, ${MAC} AND ${cur}),
        uniqIf(distinct_id, ${cur}), countIf(${cur}), uniqIf(session_id, ${cur}), uniqIf(distinct_id, ${MAC} AND ${cur}), uniqIf(distinct_id, ${PHONE} AND ${cur}),
        uniqIf(distinct_id, ${prev}), countIf(${prev}), uniqIf(session_id, ${prev}), uniqIf(distinct_id, ${MAC} AND ${prev}), uniqIf(distinct_id, ${PHONE} AND ${prev})
@@ -64,8 +69,8 @@ export async function siteTraffic(range: RangeKey, signal?: AbortSignal) {
   };
 }
 
-export async function siteBreakdowns(range: RangeKey, signal?: AbortSignal) {
-  const w = windowFor(range);
+export async function siteBreakdowns(range: RangeKey, signal?: AbortSignal, zone = UTC) {
+  const w = windowFor(range, zone);
   const rows = await query(
     `SELECT dim, key, uniq(distinct_id) AS visitors, count() AS views
      FROM (
@@ -123,8 +128,10 @@ function safeDecode(text: string) {
   }
 }
 
-export async function siteClicks(range: RangeKey, signal?: AbortSignal) {
-  const w = windowFor(range);
+const PLATFORM_LABELS: Record<string, string> = { mac: "Mac", "windows x64": "Windows x64", "windows arm64": "Windows Arm", "linux x64": "Linux" };
+
+export async function siteClicks(range: RangeKey, signal?: AbortSignal, zone = UTC) {
+  const w = windowFor(range, zone);
   const cur = isCurrent(w);
   const prev = isPrevious(w);
   const events = CLICK_EVENTS.map(([e]) => `'${e}'`).join(", ");
@@ -136,6 +143,10 @@ export async function siteClicks(range: RangeKey, signal?: AbortSignal) {
        WHERE event IN (${events}) AND ${since(compareStart(w))} AND ${SITE}
        UNION ALL
        SELECT distinct_id, timestamp, 'location' AS kind, properties['location'] AS key
+       FROM telemetry.events
+       WHERE event = 'download_clicked' AND ${since(compareStart(w))} AND ${SITE}
+       UNION ALL
+       SELECT distinct_id, timestamp, 'platform' AS kind, concat(if(properties['platform'] = '', 'mac', properties['platform']), if(properties['arch'] = '', '', concat(' ', properties['arch']))) AS key
        FROM telemetry.events
        WHERE event = 'download_clicked' AND ${since(compareStart(w))} AND ${SITE}
      )
@@ -151,6 +162,9 @@ export async function siteClicks(range: RangeKey, signal?: AbortSignal) {
     locations: of("location")
       .filter((r) => num(r[2]) > 0)
       .map((r) => ({ key: str(r[1]) || "unknown", label: str(r[1]) || "Unknown", value: num(r[3]), secondary: num(r[2]) })),
+    platforms: of("platform")
+      .filter((r) => num(r[2]) > 0)
+      .map((r) => ({ key: str(r[1]), label: PLATFORM_LABELS[str(r[1])] ?? str(r[1]), value: num(r[3]), secondary: num(r[2]) })),
     clicks: CLICK_EVENTS.map(([event, label]) => {
       const r = byEvent.get(event) ?? [];
       return { key: event, label, count: r[2] ?? 0, people: r[3] ?? 0, previousCount: hasPrev ? (r[4] ?? 0) : null, previousPeople: hasPrev ? (r[5] ?? 0) : null };
@@ -161,8 +175,8 @@ export async function siteClicks(range: RangeKey, signal?: AbortSignal) {
 const MAX_SPOTS = 80;
 const FRICTION_KIND: Record<string, "Rage" | "Dead" | "Swipe"> = { $rageclick: "Rage", $dead_click: "Dead", $dead_swipe: "Swipe" };
 
-export async function siteFriction(range: RangeKey, signal?: AbortSignal) {
-  const w = windowFor(range);
+export async function siteFriction(range: RangeKey, signal?: AbortSignal, zone = UTC) {
+  const w = windowFor(range, zone);
   const cur = isCurrent(w);
   const prev = isPrevious(w);
   const from = since(compareStart(w));
@@ -177,7 +191,7 @@ export async function siteFriction(range: RangeKey, signal?: AbortSignal) {
          WHERE event IN (${CLICK_SITE_EVENTS}) AND ${from} AND ${SITE} AND session_id != ''
          GROUP BY session_id
        )
-       SELECT event AS kind, substring(properties['$el_text'], 1, 90) AS text, ${prop("$pathname")} AS path, ${bucket(w.step)} AS b,
+       SELECT event AS kind, substring(properties['$el_text'], 1, 90) AS text, ${prop("$pathname")} AS path, ${bucket(w)} AS b,
          countIf(${real} AND ${cur}), uniqIf(distinct_id, ${real} AND ${cur}),
          countIf(${explained} AND ${cur}),
          countIf(${real} AND ${prev}), uniqIf(distinct_id, ${real} AND ${prev}),
@@ -189,7 +203,7 @@ export async function siteFriction(range: RangeKey, signal?: AbortSignal) {
       signal,
     ),
     query(
-      `SELECT ${prop("$pathname")} AS path, ${bucket(w.step)} AS b, uniqIf(distinct_id, ${cur}), uniqIf(distinct_id, ${prev})
+      `SELECT ${prop("$pathname")} AS path, ${bucket(w)} AS b, uniqIf(distinct_id, ${cur}), uniqIf(distinct_id, ${prev})
        FROM telemetry.events
        WHERE event = '$pageview' AND ${from} AND ${SITE}
        GROUP BY GROUPING SETS ((path), (b), ())`,
@@ -256,38 +270,60 @@ function normalCdf(z: number) {
   return z > 0 ? 1 - p : p;
 }
 
-export async function siteExperiment(range: RangeKey, signal?: AbortSignal) {
-  const w = windowFor(range);
+type ExperimentSpec = { flag: string; control: string; treatment: string; goal: string; secondary: string };
+
+const DOWNLOAD_BAND: ExperimentSpec = {
+  flag: "download-band",
+  control: "control",
+  treatment: "band",
+  goal: "event = 'download_clicked'",
+  secondary: "event = 'download_clicked' AND properties['location'] = 'office-band'",
+};
+
+const DONATE_FLOOR: ExperimentSpec = {
+  flag: "donate-floor",
+  control: "ten",
+  treatment: "five",
+  goal: "event = 'donate_clicked' AND properties['amount'] != ''",
+  secondary: "event = 'donate_clicked' AND properties['amount'] IN ('5', '10')",
+};
+
+async function flagExperiment(spec: ExperimentSpec, range: RangeKey, signal?: AbortSignal, zone = UTC) {
+  const w = windowFor(range, zone);
+  const exposure = `event = '$feature_flag_called' AND properties['$feature_flag'] = '${spec.flag}'`;
   const rows = await query(
-    `SELECT variant, count(), countIf(clicked_after), countIf(band_click)
+    `SELECT variant, count(), countIf(reached_goal), countIf(reached_secondary)
      FROM (
        SELECT distinct_id,
-         argMinIf(properties['$feature_flag_response'], timestamp, event = '$feature_flag_called') AS variant,
-         minIf(timestamp, event = '$feature_flag_called') AS exposed_at,
-         maxIf(timestamp, event = 'download_clicked') >= exposed_at AND countIf(event = 'download_clicked') > 0 AS clicked_after,
-         countIf(event = 'download_clicked' AND properties['location'] = 'office-band') > 0 AS band_click
+         argMinIf(properties['$feature_flag_response'], timestamp, ${exposure}) AS variant,
+         minIf(timestamp, ${exposure}) AS exposed_at,
+         countIf(${spec.goal}) > 0 AND maxIf(timestamp, ${spec.goal}) >= exposed_at AS reached_goal,
+         countIf(${spec.secondary}) > 0 AND maxIf(timestamp, ${spec.secondary}) >= exposed_at AS reached_secondary
        FROM telemetry.events
-       WHERE event IN ('$feature_flag_called', 'download_clicked') AND ${since(w.start)} AND ${SITE}
+       WHERE (${exposure} OR ${spec.goal}) AND ${since(w.start)} AND ${SITE}
        GROUP BY distinct_id
-       HAVING countIf(event = '$feature_flag_called' AND properties['$feature_flag'] = 'download-band') > 0
+       HAVING countIf(${exposure}) > 0
      )
      GROUP BY variant ORDER BY variant`,
     signal,
   );
-  const variants = rows.map((r) => ({ variant: str(r[0]) || "unknown", exposed: num(r[1]), clicked: num(r[2]), bandClicks: num(r[3]) }));
-  const control = variants.find((v) => v.variant === "control");
-  const band = variants.find((v) => v.variant === "band");
+  const variants = rows.map((r) => ({ variant: str(r[0]) || "unknown", exposed: num(r[1]), clicked: num(r[2]), secondary: num(r[3]) }));
+  const control = variants.find((v) => v.variant === spec.control);
+  const treatment = variants.find((v) => v.variant === spec.treatment);
   let pValue: number | null = null;
-  if (control && band && control.exposed > 0 && band.exposed > 0) {
-    const pooled = (control.clicked + band.clicked) / (control.exposed + band.exposed);
-    const se = Math.sqrt(pooled * (1 - pooled) * (1 / control.exposed + 1 / band.exposed));
-    if (se > 0) pValue = 2 * (1 - normalCdf(Math.abs((band.clicked / band.exposed - control.clicked / control.exposed) / se)));
+  if (control && treatment && control.exposed > 0 && treatment.exposed > 0) {
+    const pooled = (control.clicked + treatment.clicked) / (control.exposed + treatment.exposed);
+    const se = Math.sqrt(pooled * (1 - pooled) * (1 / control.exposed + 1 / treatment.exposed));
+    if (se > 0) pValue = 2 * (1 - normalCdf(Math.abs((treatment.clicked / treatment.exposed - control.clicked / control.exposed) / se)));
   }
   return { variants, pValue };
 }
 
-export async function siteVitals(range: RangeKey, signal?: AbortSignal) {
-  const w = windowFor(range);
+export const siteExperiment = (range: RangeKey, signal?: AbortSignal, zone = UTC) => flagExperiment(DOWNLOAD_BAND, range, signal, zone);
+export const siteDonateExperiment = (range: RangeKey, signal?: AbortSignal, zone = UTC) => flagExperiment(DONATE_FLOOR, range, signal, zone);
+
+export async function siteVitals(range: RangeKey, signal?: AbortSignal, zone = UTC) {
+  const w = windowFor(range, zone);
   const metric = (m: string) =>
     `quantileIf(0.75)(toFloat64OrZero(properties['$web_vitals_${m}_value']), properties['$web_vitals_${m}_value'] != ''), countIf(properties['$web_vitals_${m}_value'] != '')`;
   const rows = await query(

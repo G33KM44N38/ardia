@@ -26,4 +26,4 @@ If the named helper is absent, its first invocation compiles an executable using
 
 Inputs use DOM events, not physical mouse events or native shortcuts. Uploads and cross-origin iframe control are unsupported. Agent names are self-reported; this is browser authorization, not an OS sandbox against arbitrary same-user programs. Approved scripts can leave work running after revoke. The standard proof leaves positive script execution, a real one-hour expiry wait, native approval/revoke clicks and the browser Stop button unverified.
 
-Source: `apps/browser/src/state/automation/agentControl.ts:27,46,115`, `apps/browser/src/components/settings/panes/Agents.tsx:8`, `apps/browser/src/components/window/CliControlPill.tsx:18`, `packages/shell/ios/ControlSocket.swift:24`, `packages/ardiacore/ios/ArdiaHost.mm:257`, and `apps/cli/ardia_cli/mcp.py:13`.
+Source: `apps/browser/src/state/automation/agentControl.ts:27,46,115`, `apps/browser/src/components/settings/panes/Agents.tsx:8`, `apps/browser/src/components/window/ControlPill.tsx:19`, `packages/shell/ios/ControlSocket.swift:24`, `packages/ardiacore/ios/ArdiaHost.mm:257`, and `apps/cli/ardia_cli/mcp.py:13`.

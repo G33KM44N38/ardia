@@ -1,6 +1,7 @@
 #import "ArdiaWebViewInternal.h"
 #import "ArdiaEarlyWindow.h"
 
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 using namespace ardia_web_view;
@@ -8,11 +9,30 @@ using namespace ardia_web_view;
 namespace {
 
 const char kPageReportsKey = 0;
+const char kPopupTabKey = 0;
+const char kBlankLinkTabKey = 0;
 BOOL gLittleArdiaOpensNewTabLinks = NO;
+BOOL gPopupsOpenAsTabs = NO;
 const CFTimeInterval kNewTabLinkSeconds = 2;
 const NSUInteger kNewTabLinksKept = 4;
 const int kNewTabLinkTries = 8;
 const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
+
+BOOL IsWebAddress(NSString *url) {
+  if (![url isKindOfClass:NSString.class] || !url.length || url.length > 8192) return NO;
+  NSMutableCharacterSet *refused = [NSMutableCharacterSet whitespaceAndNewlineCharacterSet];
+  [refused formUnionWithCharacterSet:NSCharacterSet.controlCharacterSet];
+  [refused formUnionWithCharacterSet:NSCharacterSet.illegalCharacterSet];
+  if ([url rangeOfCharacterFromSet:refused].location != NSNotFound) return NO;
+  NSString *lower = url.lowercaseString;
+  if (![lower hasPrefix:@"http://"] && ![lower hasPrefix:@"https://"]) return NO;
+  NSURL *parsed = [NSURL URLWithString:url];
+  return parsed.host.length > 0 && !parsed.user && !parsed.password;
+}
+
+BOOL IsBlankAddress(NSString *url) {
+  return !url.length || [url isEqualToString:@"about:blank"];
+}
 }
 
 @interface ArdiaStashedPageReports : NSObject {
@@ -91,6 +111,7 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
   [self markTemporary];
   [self pushPeekModifier];
   [self pushSelectionPopover];
+  [self pushFieldProvider];
   [self bindRestoreKey];
   [self takePageReports];
   [tab deliverHeldPageMessages];
@@ -105,7 +126,10 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
   if (NSView *devtools = tab.devToolsView) [self devToolsChanged:devtools];
   [self layoutPage];
   [self applyPainting];
-  if (!shownEarly && (_life.creatingURL.length || tab.loading)) [self holdLittlePage];
+  const BOOL created = _firstPaint.created;
+  if (created) _firstPaint.settled = NO;
+  if (!shownEarly && (created || _life.creatingURL.length || tab.loading)) [self holdPageUntilPainted:created];
+  _firstPaint.created = created && !shownEarly && !_firstPaint.held && !_visible && !_reveal.active;
   if (_muted) tab.muted = YES;
   if (_pageBackgroundColor) tab.pageBackgroundColor = _pageBackgroundColor;
   if (_contentsBackgroundColor) tab.contentsBackgroundColor = _contentsBackgroundColor;
@@ -123,35 +147,41 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
   [self tabDidChangeFavicon:tab];
   if (_tabIndex >= 0) [self placeTab];
   if (ArdiaWindowController *controller = self.controller)
-    [ArdiaTabStrip changedInWindow:controller profile:tab.profile cause:NSNull.null];
+    [ArdiaTabStrip changedInWindow:controller profile:tab.profile cause:NSNull.null note:@{@"trigger" : @"attach"}];
+  [self settleFirstShowFocus];
 }
 
 - (void)detach {
   if (!_tab) return;
   if (TraceVisibility()) NSLog(@"[ardiacore-vis] %@ detach tab=%d", _transferKey, (int)_tab.tabId);
-  [self revealLittlePage:NO];
+  [self showHeldPage:ArdiaHeldPageEnd::Detached];
+  _firstPaint.created = NO;
   if (_tab.delegate == self) _tab.delegate = nil;
   [ArdiaTabRegistry setView:nil forTab:_tab];
   [ArdiaWebView noteShown:_tab];
   [self stashPageReports];
   AcceptDrops(_tab.view, YES);
-  if (_tab.view.superview == self) [_tab.view removeFromSuperview];
+  if (_tab.view.superview == self && !_life.keepsPageOnDetach) [_tab.view removeFromSuperview];
+  _life.keepsPageOnDetach = NO;
   [self dropDevTools];
   [self resetBlocked:NO];
-  [self endReveal];
+  [self dropReveal];
   [self dropFront];
   [self finishFrameHold];
   [self finishStandIn];
   [self stopHolding];
   _standIn.lentTo = nil;
+  _standIn.lentSince = 0;
   _tab = nil;
   _life.detached();
   _focus.onActivate = NO;
+  _focus.askedAheadOfSwitch = {};
   _focus.page = ArdiaPageFocus::Unknown;
   _focus.devTools = nil;
   _life.handingOff = NO;
   _leave.active = NO;
   _leave.generation++;
+  [self leaveScreenAhead];
 }
 
 - (void)stashPageReports {
@@ -186,6 +216,23 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
   gLittleArdiaOpensNewTabLinks = enabled;
 }
 
++ (BOOL)littleArdiaOpensNewTabLinksInPlace {
+  return gLittleArdiaOpensNewTabLinks;
+}
+
++ (void)setPopupsOpenAsTabs:(BOOL)enabled {
+  gPopupsOpenAsTabs = enabled;
+}
+
+- (BOOL)opensPopupsAsTabs {
+  return gPopupsOpenAsTabs && ![self.window.identifier isEqualToString:@"ardia.window.small"];
+}
+
+- (void)openedPopupTab:(ArdiaCoreTab *)tab {
+  objc_setAssociatedObject(tab, &kPopupTabKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [self announceOpenedTab:tab adoptId:[ArdiaTabRegistry offerTab:tab] disposition:@"foreground" link:NO tries:0];
+}
+
 - (void)openedTab:(ArdiaCoreTab *)tab adoptId:(NSString *)adoptId disposition:(NSString *)disposition {
   [self announceOpenedTab:tab adoptId:adoptId disposition:disposition link:NO tries:0];
 }
@@ -205,6 +252,7 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
                     tries:(int)tries {
   if (tab.closed) return;
   NSString *url = tab.url;
+  if (link && tries == 0 && IsBlankAddress(url)) [self noteBlankLinkTab:tab];
   if ((!url.length || [url isEqualToString:@"about:blank"]) && tries < 20) {
     __weak ArdiaWebView *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
@@ -213,7 +261,7 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
     return;
   }
   if (link && _tab) return [self matchLinkTab:tab adoptId:adoptId disposition:disposition firstURL:url ?: @"" hidden:tries > 0 tries:0];
-  [self emitOpenedTab:tab adoptId:adoptId disposition:disposition clicked:NO];
+  [self emitOpenedTab:tab adoptId:adoptId disposition:disposition clicked:nil linkWait:nil];
 }
 
 - (void)matchLinkTab:(ArdiaCoreTab *)tab
@@ -224,23 +272,34 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
                tries:(int)tries {
   if (tab.closed) return;
   NSString *clicked = _tab ? [self takeNewTabLinkFor:@[ firstURL, tab.url ?: @"" ]] : nil;
-  if (!clicked && hidden && _tab) clicked = [self takeNewTabLinkNoted:kHiddenNewTabLinkSeconds];
-  if (clicked && self.opensNewTabLinksInPlace) {
+  if (!clicked && hidden && _tab) clicked = [self takeBlankWindowNoteFor:tab] ?: [self takeNewTabLinkNoted:kHiddenNewTabLinkSeconds];
+  if (clicked && self.opensNewTabLinksInPlace && ([clicked isEqualToString:tab.url ?: @""] || IsBlankAddress(tab.url))) {
     if ([ArdiaTabRegistry takeOffered:adoptId] == tab) [tab close];
-    [self emit:@"openWindow" payload:@{@"url" : clicked, @"disposition" : @"current", @"userGesture" : @YES}];
+    [self emit:@"openWindow" payload:@{@"url" : clicked, @"disposition" : @"current", @"userGesture" : @YES, @"linkWait" : @"matched"}];
     return;
   }
-  if (clicked || !_tab || tries >= kNewTabLinkTries)
-    PeekTrace(@{@"event" : @"linkTab", @"url" : tab.url ?: @"", @"first" : firstURL, @"hidden" : @(hidden), @"clicked" : @(clicked != nil), @"tries" : @(tries)});
-  if (clicked) return [self emitOpenedTab:tab adoptId:adoptId disposition:disposition clicked:YES];
-  if (_tab && tries < kNewTabLinkTries) {
+  const BOOL activated = tries > 0 || MayHoldUserActivation(self.window);
+  const BOOL retry = !clicked && _tab && activated && tries < kNewTabLinkTries;
+  if (!retry)
+    PeekTrace(@{
+      @"event" : @"linkTab",
+      @"url" : tab.url ?: @"",
+      @"first" : firstURL,
+      @"hidden" : @(hidden),
+      @"clicked" : @(clicked != nil),
+      @"activated" : @(activated),
+      @"tries" : @(tries)
+    });
+  if (clicked) return [self emitOpenedTab:tab adoptId:adoptId disposition:disposition clicked:clicked linkWait:@"matched"];
+  if (retry) {
     __weak ArdiaWebView *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
       [weakSelf matchLinkTab:tab adoptId:adoptId disposition:disposition firstURL:firstURL hidden:hidden tries:tries + 1];
     });
     return;
   }
-  [self emitOpenedTab:tab adoptId:adoptId disposition:disposition clicked:NO];
+  [self forgetBlankLinkTab:tab];
+  [self emitOpenedTab:tab adoptId:adoptId disposition:disposition clicked:nil linkWait:tries >= kNewTabLinkTries ? @"timedOut" : @"skipped"];
 }
 
 - (void)dropStaleNewTabLinks {
@@ -250,8 +309,9 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
                 }]];
 }
 
-- (void)noteNewTabLink:(NSString *)url {
-  if (!url.length) return;
+- (void)noteNewTabLink:(NSString *)url blankWindow:(BOOL)blankWindow {
+  if (!IsWebAddress(url)) return;
+  if (blankWindow) return _blankWindowNotes.Noted(url.UTF8String, CACurrentMediaTime());
   [self dropStaleNewTabLinks];
   if (!_newTabLinks) _newTabLinks = [NSMutableArray array];
   [_newTabLinks addObject:@{@"url" : url, @"at" : @(CACurrentMediaTime())}];
@@ -277,18 +337,50 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
   return newest[@"url"];
 }
 
-- (void)emitOpenedTab:(ArdiaCoreTab *)tab adoptId:(NSString *)adoptId disposition:(NSString *)disposition clicked:(BOOL)clicked {
-  NSString *url = tab.url;
+- (void)noteBlankLinkTab:(ArdiaCoreTab *)tab {
+  static std::uint64_t opened = 0;
+  objc_setAssociatedObject(tab, &kBlankLinkTabKey, @(++opened), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  _blankWindowNotes.OpenedBlank(opened, CACurrentMediaTime());
+}
+
+- (nullable NSString *)takeBlankWindowNoteFor:(ArdiaCoreTab *)tab {
+  NSNumber *opened = objc_getAssociatedObject(tab, &kBlankLinkTabKey);
+  if (!opened) return nil;
+  const std::optional<std::string> url = _blankWindowNotes.Take(opened.unsignedLongLongValue, CACurrentMediaTime());
+  if (!url) return nil;
+  objc_setAssociatedObject(tab, &kBlankLinkTabKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  return @(url->c_str());
+}
+
+- (void)forgetBlankLinkTab:(ArdiaCoreTab *)tab {
+  NSNumber *opened = objc_getAssociatedObject(tab, &kBlankLinkTabKey);
+  if (!opened) return;
+  objc_setAssociatedObject(tab, &kBlankLinkTabKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  _blankWindowNotes.Forget(opened.unsignedLongLongValue);
+}
+
+- (void)emitOpenedTab:(ArdiaCoreTab *)tab
+              adoptId:(NSString *)adoptId
+          disposition:(NSString *)disposition
+              clicked:(nullable NSString *)clicked
+             linkWait:(nullable NSString *)linkWait {
+  NSString *url = IsWebAddress(clicked) && IsBlankAddress(tab.url) ? clicked : tab.url;
   NSMutableDictionary *payload = [@{
     @"url" : url ?: @"",
     @"disposition" : disposition,
     @"adoptId" : adoptId,
     @"userGesture" : @YES,
     @"postBody" : @NO,
-    @"fromClick" : @(clicked),
+    @"fromClick" : @(clicked != nil),
   } mutableCopy];
   if (tab.profile.offTheRecord) payload[@"profile"] = ardia_host::OriginalProfileNameOf(tab.profile);
   if (clicked) payload[@"point"] = RecentClickPoint(self);
+  if (linkWait) payload[@"linkWait"] = linkWait;
+  if ([disposition isEqualToString:@"window"] && TakeShiftClick(self)) payload[@"shiftClick"] = @YES;
+  if (objc_getAssociatedObject(tab, &kPopupTabKey)) {
+    objc_setAssociatedObject(tab, &kPopupTabKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    payload[@"popup"] = @YES;
+  }
   [self emit:@"openWindow" payload:payload];
 }
 
@@ -307,7 +399,11 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
 - (void)tabActivatedByChrome:(BOOL)chromes {
   if (TraceVisibility()) NSLog(@"[ardiacore-vis] %@ chrome-activated tab=%d byChrome=%d", _transferKey, _tab ? (int)_tab.tabId : -1, chromes);
   if (_standalone) return;
-  [self requestFocusRestore];
+  if (chromes && _visible && !_selected) {
+    if (TraceVisibility()) NSLog(@"[ardiacore-vis] %@ activated by Chrome in a pane that isn't selected: focus stays", _transferKey);
+  } else {
+    [self requestFocusRestore];
+  }
   if (_sent.navigationQueued) [self emitNavigation];
 }
 
@@ -322,7 +418,7 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
     NSView *page = _tab.view;
     if (page.superview == self) [self addSubview:devToolsView positioned:NSWindowBelow relativeTo:page];
     else [self addSubview:devToolsView];
-    AcceptDrops(devToolsView, _visible);
+    [self acceptDropsIfShown];
   }
   [self layoutPage];
 }
@@ -342,6 +438,7 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
 
 - (void)tab:(ArdiaCoreTab *)tab rendererGone:(NSString *)status code:(int)code {
   _reports.crashed = YES;
+  [self dropReveal];
   [self resetPageMedia];
   [self emit:@"crashed" payload:@{@"status" : @(code), @"reason" : status ?: @"unknown", @"code" : @(code)}];
 }
@@ -357,8 +454,52 @@ const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
   return [_tab discard] && _tab.discarded ? @"discarded" : @"refused";
 }
 
+- (NSArray<NSNumber *> *)sleepIfHiddenFor:(NSTimeInterval)seconds {
+  if (!_tab || _tab.closed || _tab.discarded) return @[ @-1 ];
+  return [_tab sleepIfHiddenFor:seconds];
+}
+
+- (NSArray<NSNumber *> *)sleepIfUnusedFor:(NSTimeInterval)seconds {
+  if (!_tab || _tab.closed || _tab.discarded) return @[ @-1 ];
+  SEL unused = NSSelectorFromString(@"sleepIfUnusedFor:");
+  if (![_tab respondsToSelector:unused]) return [_tab sleepIfHiddenFor:seconds];
+  return ((NSArray<NSNumber *> * (*)(id, SEL, NSTimeInterval)) objc_msgSend)(_tab, unused, seconds);
+}
+
+- (BOOL)wakeIfSleeping {
+  if (!_tab || _tab.closed || !_tab.discarded) return NO;
+  [_tab loadIfNeeded];
+  return YES;
+}
+
+- (NSString *)keptFromUnloadingBy {
+  if (!_tab || _tab.closed || _tab.profile.offTheRecord || !_transferKey.length) return @"tab";
+  if (_visible) return @"visible";
+  if (_standalone || _temporary || _extensionHost.length) return @"ownWindow";
+  if (_life.closed() || _life.handingOff || _life.moving || _life.pendingURL) return @"moving";
+  if (_standIn.tab || _standIn.lentTo || _frameHold.holding || _frameHold.awaiting || _reveal.active) return @"transition";
+  if (_reports.capturing) return @"capture";
+  if (_reports.inPictureInPicture) return @"pictureInPicture";
+  if (_devtoolsView) return @"devTools";
+  return nil;
+}
+
+- (BOOL)unloadKeepingHistory {
+  if (self.keptFromUnloadingBy) return NO;
+  ArdiaCoreTab *tab = _tab;
+  ArdiaWindowController *controller = [ArdiaWindowController holding:tab];
+  controller.hostChanges++;
+  [self detach];
+  const BOOL unloaded = [tab unloadKeepingHistory];
+  if (unloaded) [self forgetRestoreKey];
+  else [self attach:tab];
+  controller.hostChanges--;
+  return unloaded;
+}
+
 - (void)tabDidChangeDiscarded:(ArdiaCoreTab *)tab {
-  if (tab.discarded) [self emit:@"discarded" payload:@{@"url" : tab.url ?: @""}];
+  if (tab.discarded) [self dropReveal];
+  if (tab.discarded) [self emit:@"discarded" payload:@{@"url" : tab.url ?: @"", @"reason" : tab.discardReason ?: @""}];
   else [self emit:@"ready" payload:@{}];
 }
 

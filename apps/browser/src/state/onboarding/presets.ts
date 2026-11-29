@@ -1,7 +1,7 @@
 import type { Settings } from "../settings/settings";
-import { DEFAULT_LINK_ROUTING, RECENT } from "../../lib/linkRouting";
+import { PLATFORM_FEATURES, type PlatformFeatures } from "../../lib/platformFeatures";
 
-export type BrowserSourceId = "arc" | "dia" | "chrome" | "safari" | "firefox" | "zen" | "brave" | "edge" | "fresh";
+export type BrowserSourceId = "arc" | "dia" | "chrome" | "safari" | "firefox" | "zen" | "brave" | "edge" | "helium" | "chromium" | "vivaldi" | "opera" | "fresh";
 
 export type Preset = BrowserSourceId;
 
@@ -14,11 +14,15 @@ export const PRESET_NAMES: Record<Preset, string> = {
   zen: "Zen",
   brave: "Brave",
   edge: "Edge",
+  helium: "Helium",
+  chromium: "Chromium",
+  vivaldi: "Vivaldi",
+  opera: "Opera",
   fresh: "Ardia",
 };
 
-const CLASSIC_TABS: Partial<Settings> = {
-  tabLayout: "top",
+export const classicTabs = ({ classicPresetsPutTabsOnTop }: Pick<PlatformFeatures, "classicPresetsPutTabsOnTop">): Partial<Settings> => ({
+  ...(classicPresetsPutTabsOnTop ? { tabLayout: "top" as const } : {}),
   addressBar: "toolbar",
   commandBarPlacement: "field",
   newTabOpens: "page",
@@ -36,11 +40,16 @@ const CLASSIC_TABS: Partial<Settings> = {
   hideToolbarWhileScrolling: false,
   bookmarksBar: "newTab",
   searchEngine: "google",
-  commandBarPreference: "search",
-  profileSwitcherIcons: false,
+  openLinksInLittleArdia: false,
   peekLinksToOtherSites: false,
-  linkRouting: { ...DEFAULT_LINK_ROUTING, defaultDestination: RECENT },
-};
+  newTabLinksOpenIn: "tab",
+  tabSwitcherOrder: "inOrder",
+  tabSwitcherView: "none",
+});
+
+const RECENT_TABS: Partial<Settings> = { tabSwitcherOrder: "recent", tabSwitcherView: "thumbnails" };
+
+const CLASSIC_TABS = classicTabs(PLATFORM_FEATURES);
 
 export const PRESETS: Record<Preset, Partial<Settings>> = {
   dia: {
@@ -56,16 +65,15 @@ export const PRESETS: Record<Preset, Partial<Settings>> = {
     balancedTopApps: false,
     peekModifier: "shift",
     undoReopensClosedTab: false,
-    cmdClickCreatesTabGroup: true,
     appearance: "auto",
     extendWebsiteColor: true,
     hideToolbarWhileScrolling: true,
     bookmarksBar: "never",
     searchEngine: "google",
-    commandBarPreference: "website",
-    profileSwitcherIcons: false,
-    peekLinksToOtherSites: false,
-    linkRouting: DEFAULT_LINK_ROUTING,
+    openLinksInLittleArdia: true,
+    peekLinksToOtherSites: true,
+    newTabLinksOpenIn: "peek",
+    ...RECENT_TABS,
   },
   arc: {
     tabLayout: "sidebar",
@@ -86,10 +94,10 @@ export const PRESETS: Record<Preset, Partial<Settings>> = {
     hideToolbarWhileScrolling: true,
     bookmarksBar: "never",
     searchEngine: "google",
-    commandBarPreference: "website",
-    profileSwitcherIcons: true,
+    openLinksInLittleArdia: true,
     peekLinksToOtherSites: true,
-    linkRouting: DEFAULT_LINK_ROUTING,
+    newTabLinksOpenIn: "peek",
+    ...RECENT_TABS,
   },
   zen: {
     tabLayout: "sidebar",
@@ -110,17 +118,22 @@ export const PRESETS: Record<Preset, Partial<Settings>> = {
     hideToolbarWhileScrolling: false,
     bookmarksBar: "never",
     searchEngine: "google",
-    commandBarPreference: "search",
-    profileSwitcherIcons: true,
+    openLinksInLittleArdia: false,
     peekLinksToOtherSites: true,
-    linkRouting: { ...DEFAULT_LINK_ROUTING, defaultDestination: RECENT },
+    newTabLinksOpenIn: "peek",
+    tabSwitcherOrder: "inOrder",
+    tabSwitcherView: "none",
   },
   chrome: CLASSIC_TABS,
   firefox: CLASSIC_TABS,
   safari: { ...CLASSIC_TABS, extendWebsiteColor: true, bookmarksBar: "never" },
   brave: { ...CLASSIC_TABS, searchEngine: "brave" },
   edge: { ...CLASSIC_TABS, searchEngine: "bing" },
-  fresh: { addressBar: "sidebar", commandBarPlacement: "centred", newTabPosition: "nextToCurrent", newTabButtonPosition: "bottom", profileSwitcherIcons: false, peekLinksToOtherSites: false },
+  helium: CLASSIC_TABS,
+  chromium: CLASSIC_TABS,
+  vivaldi: { ...CLASSIC_TABS, ...RECENT_TABS },
+  opera: { ...CLASSIC_TABS, ...RECENT_TABS },
+  fresh: { addressBar: "sidebar", commandBarPlacement: "centred", newTabPosition: "nextToCurrent", newTabButtonPosition: "bottom" },
 };
 
 export const setsUpLikeBrowser = (source: BrowserSourceId | null): source is Exclude<BrowserSourceId, "fresh"> => !!source && source !== "fresh";

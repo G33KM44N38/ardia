@@ -7,6 +7,7 @@
 #import "ArdiaServices.h"
 
 #import <objc/runtime.h>
+#import <os/log.h>
 
 #include <climits>
 #include <cmath>
@@ -16,21 +17,34 @@ using namespace ardia_runtime;
 
 namespace {
 
-NSDictionary *SelectionState(NSDictionary *d) {
+NSDictionary *SelectionState(NSDictionary *d, CGFloat rootPerPage) {
   NSString *text = Text(d, @"text", 4000);
   NSDictionary *rect = Field<NSDictionary>(d, @"rect");
   double x, y, width, height;
   if (!text || !Finite(rect, @"x", &x) || !Finite(rect, @"y", &y) || !Finite(rect, @"width", &width) ||
       !Finite(rect, @"height", &height))
     return nil;
-  return @{@"text" : text, @"rect" : @{@"x" : @(x), @"y" : @(y), @"width" : @(width), @"height" : @(height)}};
+  return @{@"text" : text, @"rect" : @{@"x" : @(x * rootPerPage), @"y" : @(y * rootPerPage), @"width" : @(width * rootPerPage),
+                                       @"height" : @(height * rootPerPage)}};
 }
 
 BOOL gDisplayMediaPicker = YES;
 }
 
 static BOOL gSelectionPopover = YES;
+static BOOL gBlockAutoplayEverywhere = NO;
 static char kScriptFramesKey;
+static char kSameSiteFramesKey;
+
+const CFTimeInterval kTrustedInputSeconds = 5;
+const NSUInteger kTrustedInputOriginsKept = 16;
+
+static NSInteger AutoplayBlockedCount(id value) {
+  if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return 0;
+  const double count = [value doubleValue];
+  if (!std::isfinite(count) || count < 1) return 0;
+  return count >= 20 ? 20 : (NSInteger)count;
+}
 
 static NSDictionary *DisplayMediaAudioOffer(NSDictionary *message) {
   if (!Flag(message, @"audio")) return nil;
@@ -55,7 +69,8 @@ static NSString *DisplayMediaAudioFor(NSDictionary *offer, NSString *sourceId) {
 namespace ardia_web_view {
 
 void AnswerHello(ArdiaCoreTab *tab, NSString *profile, NSString *sidebar, NSString *frameId, BOOL main, NSString *verifiedOrigin) {
-  NSString *origin = (main ? VerifiedOrigin(verifiedOrigin) : nil) ?: OriginOf(tab.url);
+  NSString *sender = VerifiedOrigin(verifiedOrigin);
+  NSString *origin = (main ? sender : nil) ?: OriginOf(tab.url);
   __weak ArdiaCoreTab *weakTab = tab;
   void (^answer)(BOOL) = ^(BOOL blockAutoplay) {
     ArdiaCoreTab *to = weakTab;
@@ -65,6 +80,9 @@ void AnswerHello(ArdiaCoreTab *tab, NSString *profile, NSString *sidebar, NSStri
     if (gDisplayMediaPicker) config[@"displayMediaPicker"] = @YES;
     if (main && ArdiaFieldTimingEnabled()) config[@"fieldTiming"] = @YES;
     if (main) config[@"selectionPopover"] = @(gSelectionPopover);
+    if (main || (sender.length && [sender isEqualToString:OriginOf(to.url)])) config[@"fieldProvider"] = FieldProviderFor(profile) ?: @NO;
+    if (!main && sender.length)
+      if (NSNumber *age = [[ArdiaTabRegistry viewForTab:to] trustedInputAgeMsForOrigin:sender]) config[@"embedInputAgeMs"] = age;
     config[@"peek"] = gPeekModifier;
     config[@"split"] = SplitLinkModifier();
     config[@"peekOtherSites"] = @([ArdiaTabRegistry viewForTab:to].peeksLinksToOtherSites);
@@ -77,7 +95,7 @@ void AnswerHello(ArdiaCoreTab *tab, NSString *profile, NSString *sidebar, NSStri
   if (origin && [origin hasPrefix:@"http"])
     [ArdiaServices siteSettings:profile ?: @"" origin:origin reply:^(NSDictionary *settings, NSString *) {
       NSDictionary *autoplay = [settings[@"autoplay"] isKindOfClass:NSDictionary.class] ? settings[@"autoplay"] : nil;
-      answer([autoplay[@"value"] isEqual:@"block"]);
+      answer([autoplay[@"value"] isEqual:@"block"] || (gBlockAutoplayEverywhere && (!autoplay || [autoplay[@"isDefault"] boolValue])));
     }];
   else
     answer(NO);
@@ -96,9 +114,26 @@ NSMutableOrderedSet<NSString *> *ScriptFramesOf(ArdiaCoreTab *tab) {
 
 @implementation ArdiaWebView (PageMessages)
 
+- (void)noteTrustedInputFrom:(NSString *)origin {
+  if (!_trustedInputAt) _trustedInputAt = [NSMutableDictionary dictionary];
+  if (!_trustedInputAt[origin] && _trustedInputAt.count >= kTrustedInputOriginsKept) [_trustedInputAt removeAllObjects];
+  _trustedInputAt[origin] = @(CACurrentMediaTime());
+}
+
+- (nullable NSNumber *)trustedInputAgeMsForOrigin:(NSString *)origin {
+  NSNumber *at = _trustedInputAt[origin];
+  if (!at) return nil;
+  const CFTimeInterval age = CACurrentMediaTime() - at.doubleValue;
+  return age >= 0 && age < kTrustedInputSeconds ? @((NSInteger)(age * 1000)) : nil;
+}
+
 + (void)setDisplayMediaPicker:(BOOL)enabled {
   gDisplayMediaPicker = enabled;
   ArdiaCoreEngine.pagesPickDisplayMedia = enabled;
+}
+
++ (void)setBlockAutoplayEverywhere:(BOOL)enabled {
+  gBlockAutoplayEverywhere = enabled;
 }
 
 + (void)setSelectionPopoverEnabled:(BOOL)enabled {
@@ -118,35 +153,56 @@ NSMutableOrderedSet<NSString *> *ScriptFramesOf(ArdiaCoreTab *tab) {
   NSDictionary *dict = [data isKindOfClass:NSDictionary.class] ? data : nil;
   frameId = frameId ?: @"";
   if ([kind isEqualToString:@"hello"]) {
+    if (main) [_trustedInputAt removeAllObjects];
     PeekTrace(@{@"event" : @"hello", @"main" : @(main), @"frame" : frameId ?: @"", @"url" : Text(dict, @"url", 8192) ?: @""});
     if (main && !tab.discarded) [self resetPageMedia];
+    if (main) _reports.exclusiveFrames = nil;
+    if (main) [ArdiaWebView resetFieldProviderPage:tab];
     if (main && ![(Text(dict, @"url", 8192) ?: @"about:") hasPrefix:@"about:"]) _requests.requestedURL = nil;
-    [self noteScriptFrame:frameId main:main];
+    [self noteScriptFrame:frameId main:main sameSite:[self sameSiteFrame:main origin:sender]];
     [self callFrame:frameId kind:@"peekConfig" json:PeekConfigJSON(self)];
     AnswerHello(tab, _profile, _sidebarProfile, frameId, main, verifiedOrigin);
-    if (main && _littlePage.held) [self callFrame:frameId kind:@"firstPaint" json:@"{}"];
+    if (main) [self sendMetricsGenerationTo:frameId];
+    if (main) _firstPaint.scripted = YES;
+    if (main && _firstPaint.held) [self callFrame:frameId kind:@"firstPaint" json:@"{}"];
   } else if ([kind isEqualToString:@"displayMediaHello"]) {
     [self callFrame:frameId kind:@"config" json:gDisplayMediaPicker ? @"{\"displayMediaPicker\":true}" : @"{}"];
   } else if ([kind isEqualToString:@"firstPaint"] && main) {
     NSString *url = Text(dict, @"url", 8192);
-    if (url.length && ![url hasPrefix:@"about:"] && SamePage(url, tab.url)) [self revealLittlePage:YES];
+    if (url.length && ![url hasPrefix:@"about:"] && SamePage(url, tab.url))
+      [self showHeldPage:Flag(dict, @"loaded") ? ArdiaHeldPageEnd::Loaded : ArdiaHeldPageEnd::Painted];
   } else if ([kind isEqualToString:@"peek"] && dict) {
     [self peekLink:dict frame:frameId main:main];
   } else if ([kind isEqualToString:@"route"] && dict) {
     [self routeLink:dict];
   } else if ([kind isEqualToString:@"peekHello"]) {
-    [self noteScriptFrame:frameId main:main];
+    const BOOL sameSite = [self sameSiteFrame:main origin:sender];
+    [self noteScriptFrame:frameId main:main sameSite:sameSite];
     [self callFrame:frameId kind:@"peekConfig" json:PeekConfigJSON(self)];
+    [self callFrame:frameId kind:@"fieldProvider" json:sameSite ? FieldProviderJSON(_profile) : @"false"];
   } else if ([kind isEqualToString:@"peekGone"]) {
     [self forgetScriptFrame:frameId];
+  } else if ([kind isEqualToString:@"exclusive"] && dict) {
+    if (!_reports.exclusiveFrames) _reports.exclusiveFrames = [NSMutableSet set];
+    if (Flag(dict, @"held")) [_reports.exclusiveFrames addObject:frameId];
+    else [_reports.exclusiveFrames removeObject:frameId];
   } else if ([kind isEqualToString:@"commandWheel"] && dict) {
     [self commandWheelFromPage:dict];
   } else if ([kind isEqualToString:@"peekTrace"] && dict) {
     PeekTrace(@{@"event" : @"page", @"main" : @(main), @"page" : dict});
   } else if ([kind isEqualToString:@"selection"] && main) {
-    [self emit:@"selection" payload:@{@"selection" : SelectionState(dict) ?: NSNull.null}];
+    [self emit:@"selection" payload:@{@"selection" : SelectionState(dict, RootPointsPerLocalPoint(self)) ?: NSNull.null}];
   } else if ([kind isEqualToString:@"newTabLink"] && dict) {
-    [self noteNewTabLink:Text(dict, @"url", 8192)];
+    [self noteNewTabLink:Text(dict, @"url", 8192) blankWindow:Flag(dict, @"blankWindow")];
+  } else if ([kind isEqualToString:@"trustedInput"] && !main) {
+    if ([VerifiedOrigin(verifiedOrigin) hasPrefix:@"http"]) [self noteTrustedInputFrom:VerifiedOrigin(verifiedOrigin)];
+  } else if ([kind isEqualToString:@"autoplayBlocked"] && dict) {
+    const NSInteger count = AutoplayBlockedCount(dict[@"count"]);
+    const CFTimeInterval now = CACurrentMediaTime();
+    if (count > 0 && now - _autoplayBlockedAt >= 1) {
+      _autoplayBlockedAt = now;
+      [self emit:@"autoplayBlocked" payload:@{@"count" : @(count)}];
+    }
   } else if ([kind isEqualToString:@"linkDrop"] && main) {
     NSString *url = Text(dict, @"url", 8192);
     NSString *scheme = (url.length ? [NSURL URLWithString:url].scheme.lowercaseString : nil) ?: @"";
@@ -168,16 +224,58 @@ NSMutableOrderedSet<NSString *> *ScriptFramesOf(ArdiaCoreTab *tab) {
       NSNumber *at = [dict[what] isKindOfClass:NSNumber.class] ? dict[what] : nil;
       if (at && fabs(at.doubleValue - ArdiaFieldNow()) < 600000) ArdiaFieldMark(_transferKey, what, at.doubleValue);
     }
+  } else if ([kind isEqualToString:@"pageMetrics"] && dict) {
+    [self notePageMetrics:dict main:main];
   } else if ([kind isEqualToString:@"scroll"] && main) {
     NSString *state = Text(dict, @"state", 8);
     if ([@[ @"down", @"up", @"top" ] containsObject:state ?: @""])
       [self emit:@"scroll" payload:@{@"state" : state}];
+  } else if ([kind isEqualToString:@"fieldFocus"] && main && dict) {
+    double generation;
+    double sequence;
+    if (Finite(dict, @"generation", &generation) && Finite(dict, @"seq", &sequence))
+      [ArdiaWebView noteFieldFocus:Text(dict, @"field", 16) sequence:sequence generation:generation query:Text(dict, @"query", 64) owner:tab];
+  } else if ([kind isEqualToString:@"fieldProviderHint"] && dict) {
+    NSString *state = Text(dict, @"state", 16);
+    if ([@[ @"shown", @"dismissed" ] containsObject:state ?: @""] && [self sameSiteFrame:main origin:sender] && FieldProviderFor(_profile))
+      [self emit:@"fieldProviderHint" payload:@{@"state" : state}];
+  } else if ([kind isEqualToString:@"fieldProvider"] && dict) {
+    double generation;
+    NSString *field = Text(dict, @"field", 16);
+    if (!Finite(dict, @"generation", &generation) || !field || ![self sameSiteFrame:main origin:sender]) return;
+    __weak ArdiaWebView *weakSelf = self;
+    void (^report)(NSDictionary *) = ^(NSDictionary *result) {
+      NSString *reason = result[@"reason"];
+      if ([reason isEqualToString:@"noProvider"] || [reason isEqualToString:@"stale"]) return;
+      NSMutableDictionary *payload = [@{@"via" : @"badge", @"shown" : result[@"shown"] ?: @NO} mutableCopy];
+      if (reason) payload[@"reason"] = reason;
+      if (result[@"panel"]) payload[@"panel"] = result[@"panel"];
+      [weakSelf emit:@"fieldProviderOpened" payload:payload];
+    };
+    if (!_visible) {
+      os_log(OS_LOG_DEFAULT, "[ardiacore] system passwords panel refused reason=hidden via=badge");
+      report(@{@"shown" : @NO, @"reason" : @"hidden"});
+    }
+    else [ArdiaWebView requestSystemPanelIn:tab.view owner:tab profile:_profile field:field generation:generation completion:report];
+  } else if ([kind isEqualToString:@"verificationCode"] && main && dict) {
+    double generation;
+    if (!Finite(dict, @"generation", &generation)) return;
+    NSDictionary *offer = [ArdiaWebView offerVerificationCode:Field<NSString>(dict, @"url")
+                                                        owner:tab
+                                                        frame:frameId
+                                                      profile:_profile
+                                                   generation:generation];
+    if (offer) [self emit:@"verificationCodeFound" payload:@{@"token" : offer[@"token"], @"app" : offer[@"app"], @"main" : @YES}];
   } else if ([kind isEqualToString:@"drm"] && dict) {
-    [self emit:@"protectedMedia" payload:@{@"keySystem" : Text(dict, @"keySystem", 64) ?: @"", @"main" : @(main)}];
+    NSMutableDictionary *request = [@{@"keySystem" : Text(dict, @"keySystem", 64) ?: @"", @"main" : @(main)} mutableCopy];
+    NSString *stage = Text(dict, @"stage", 16);
+    if ([@[ @"access", @"createMediaKeys", @"licence", @"keystatus" ] containsObject:stage ?: @""]) request[@"stage"] = stage;
+    [self emit:@"protectedMedia" payload:request];
   } else if ([kind isEqualToString:@"nowPlaying"]) {
     if (!_reports.nowPlaying) _reports.nowPlaying = [ArdiaNowPlaying new];
     NSDictionary *state = [_reports.nowPlaying noteFrame:frameId page:dict main:main];
     [self emit:@"nowPlaying" payload:@{@"state" : state ?: NSNull.null}];
+    [self autoPictureInPictureInputsChanged];
   } else if ([kind isEqualToString:@"theme"]) {
     if (!main || !dict) return;
     NSString *color = [dict[@"color"] isKindOfClass:NSString.class] ? Text(dict, @"color", 64) : nil;
@@ -249,22 +347,65 @@ NSMutableOrderedSet<NSString *> *ScriptFramesOf(ArdiaCoreTab *tab) {
           @"origin" : OriginOf(tab.url) ?: sender,
           @"frameOrigin" : sender,
           @"audio" : audio ?: NSNull.null,
-          @"sources" : ArdiaHost.displayMediaSources
+          @"sources" : ArdiaHost.displayMediaSources,
+          @"controller" : @([dict[@"controller"] isEqual:@YES])
         }];
   }
 }
 
-- (void)noteScriptFrame:(NSString *)frameId main:(BOOL)main {
+static NSMutableSet<NSString *> *SameSiteFramesOf(ArdiaCoreTab *tab) {
+  if (!tab) return nil;
+  NSMutableSet *frames = objc_getAssociatedObject(tab, &kSameSiteFramesKey);
+  if (!frames) {
+    frames = [NSMutableSet set];
+    objc_setAssociatedObject(tab, &kSameSiteFramesKey, frames, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  return frames;
+}
+
+- (void)noteScriptFrame:(NSString *)frameId main:(BOOL)main sameSite:(BOOL)sameSite {
   InstallPeekMonitor();
   NSMutableOrderedSet<NSString *> *frames = ScriptFramesOf(_tab);
+  NSMutableSet<NSString *> *sameSiteFrames = SameSiteFramesOf(_tab);
   if (!frames || !frameId.length) return;
   [frames removeObject:frameId];
   [frames addObject:frameId];
-  while (frames.count > 512) [frames removeObjectAtIndex:0];
+  if (sameSite) [sameSiteFrames addObject:frameId];
+  else [sameSiteFrames removeObject:frameId];
+  while (frames.count > 512) {
+    [sameSiteFrames removeObject:frames.firstObject];
+    [frames removeObjectAtIndex:0];
+  }
 }
 
 - (void)forgetScriptFrame:(NSString *)frameId {
-  if (frameId.length) [ScriptFramesOf(_tab) removeObject:frameId];
+  if (!frameId.length) return;
+  if (_tab) [ArdiaWebView dropVerificationCodesOf:_tab frame:frameId];
+  [ScriptFramesOf(_tab) removeObject:frameId];
+  [SameSiteFramesOf(_tab) removeObject:frameId];
+  [_reports.exclusiveFrames removeObject:frameId];
+}
+
+- (void)pushFieldProvider {
+  if (!_tab) return;
+  NSString *state = FieldProviderJSON(_profile);
+  NSSet<NSString *> *sameSite = [SameSiteFramesOf(_tab) copy];
+  [self callFrame:@"" kind:@"fieldProvider" json:state];
+  for (NSString *frameId in [ScriptFramesOf(_tab) copy])
+    [self callFrame:frameId kind:@"fieldProvider" json:[sameSite containsObject:frameId] ? state : @"false"];
+}
+
+- (void)pushFieldProviderHint:(NSString *)json {
+  if (!_tab) return;
+  NSSet<NSString *> *sameSite = [SameSiteFramesOf(_tab) copy];
+  if (!sameSite.count) return [self callFrame:@"" kind:@"fieldProviderHint" json:json];
+  for (NSString *frameId in sameSite) [self callFrame:frameId kind:@"fieldProviderHint" json:json];
+}
+
+- (BOOL)sameSiteFrame:(BOOL)main origin:(NSString *)origin {
+  if (main) return YES;
+  NSString *top = OriginOf(_tab.url);
+  return origin.length && top.length && [origin isEqualToString:top];
 }
 
 - (void)pushSelectionPopover {
@@ -278,12 +419,14 @@ NSMutableOrderedSet<NSString *> *ScriptFramesOf(ArdiaCoreTab *tab) {
 
 - (void)resetPageMedia {
   if ([_reports.nowPlaying reset]) [self emit:@"nowPlaying" payload:@{@"state" : NSNull.null}];
+  [self autoPictureInPictureInputsChanged];
 }
 
 - (void)resolveDisplayMedia:(NSString *)requestId sourceId:(NSString *)sourceId audio:(BOOL)shareAudio {
   NSDictionary *request = requestId ? _reports.displayRequests[requestId] : nil;
   if (!request) return;
   [_reports.displayRequests removeObjectForKey:requestId];
+  if (sourceId.length && ![ArdiaHost mayCaptureDesktopSource:sourceId]) sourceId = nil;
   NSString *audio = shareAudio && sourceId.length ? DisplayMediaAudioFor(Field<NSDictionary>(request, @"audio"), sourceId) : nil;
   if (sourceId.length && _tab)
     [ArdiaCoreEngine allowDesktopCapture:sourceId

@@ -10,30 +10,43 @@ enum CommandTable {
     case reopenClosedTab
     case reopenClosedWindow
     case restoreClosed
+    case clearRecentlyClosed
     case focusCommandBar
     case closeTab
     case closeAllTabs
+    case closeDuplicateTabs
     case print
     case copyUrl
     case copyUrlAsMarkdown
     case findInPage
     case findNext
     case findPrevious
+    case hideElement
+    case showHiddenElements
     case setAppearance
     case reload
     case forceReload
     case toggleTabLayout
+    case setTabLayout
     case toggleSidebarSide
     case toggleSidebar
+    case toggleCompactToolbar
+    case togglePinnedFold
     case openSplitPane
+    case openSplitPaneBelow
     case useSelectionForFind
     case findAndReplace
     case jumpToSelection
     case focusNextPane
     case focusPreviousPane
+    case moveSplitPaneLeft
+    case moveSplitPaneRight
+    case moveSplitPaneUp
+    case moveSplitPaneDown
     case toggleFullUrl
     case toggleJavaScriptFromAppleEvents
     case toggleAddressBar
+    case toggleMinimalism
     case cast
     case zoomReset
     case zoomIn
@@ -61,6 +74,7 @@ enum CommandTable {
     case restoreArcFolders
     case toggleMute
     case togglePageEngine
+    case toggleReader
     case downloads
     case mergeAllWindows
     case switchProfile
@@ -80,6 +94,7 @@ enum CommandTable {
     case newGroupWithTabs
     case cleanUpTabs
     case tidyPins
+    case sortTabs
     case searchTabs
     case renameTab
     case changeTabIcon
@@ -89,6 +104,7 @@ enum CommandTable {
     case reportProblem
     case keyboardShortcuts
     case copyDiagnostics
+    case copyLastFreeze
     case toolTour
     case videoTour
     case releaseNotes
@@ -119,32 +135,47 @@ enum CommandTable {
     "toggleOpenLinksInLittleArdia": "Open Links from Other Apps in Main Window",
     "reopenClosedTab": "Reopen Closed Tab",
     "reopenClosedWindow": "Reopen Closed Window",
+    "clearRecentlyClosed": "Clear Recently Closed",
     "focusCommandBar": "Open Command Bar",
     "closeTab": "Close Tab",
     "closeAllTabs": "Close All Tabs",
+    "closeDuplicateTabs": "Close Duplicate Tabs",
     "print": "Print…",
     "copyUrl": "Copy URL",
     "copyUrlAsMarkdown": "Copy URL as Markdown",
     "findInPage": "Find…",
     "findNext": "Find Next",
     "findPrevious": "Find Previous",
+    "hideElement": "Hide Element…",
+    "showHiddenElements": "Hidden Elements on This Site…",
     "setAppearance:auto": "Automatic",
     "setAppearance:light": "Light",
     "setAppearance:dark": "Dark",
     "reload": "Refresh",
     "forceReload": "Force Refresh the Page",
     "toggleTabLayout": "Show Tabs in Sidebar",
+    "setTabLayout:sidebarLeft": "Sidebar on Left",
+    "setTabLayout:sidebarRight": "Sidebar on Right",
+    "setTabLayout:top": "Top Tab Bar",
     "toggleSidebarSide": "Sidebar on Right",
     "toggleSidebar": "Auto-Hide Tabs",
+    "toggleCompactToolbar": "Compact Toolbar",
+    "togglePinnedFold": "Collapse Pinned Tabs",
     "openSplitPane": "Open Split Pane",
+    "openSplitPaneBelow": "Open Split Pane Below",
     "useSelectionForFind": "Use Selection for Find",
     "findAndReplace": "Find and Replace…",
     "jumpToSelection": "Jump to Selection",
     "focusNextPane": "Focus Next Split Pane",
     "focusPreviousPane": "Focus Previous Split Pane",
+    "moveSplitPaneLeft": "Move Split Pane Left",
+    "moveSplitPaneRight": "Move Split Pane Right",
+    "moveSplitPaneUp": "Move Split Pane Up",
+    "moveSplitPaneDown": "Move Split Pane Down",
     "toggleFullUrl": "Show Full URL",
     "toggleJavaScriptFromAppleEvents": "Allow JavaScript from Apple Events",
     "toggleAddressBar": "Show Address Bar in Sidebar",
+    "toggleMinimalism": "Minimalism Mode",
     "cast": "Cast…",
     "zoomReset": "Zoom to Actual Size",
     "zoomIn": "Zoom In",
@@ -174,6 +205,7 @@ enum CommandTable {
     "bookmarkPage": "Add to Bookmarks…",
     "toggleMute": "Mute Tab",
     "togglePageEngine": "Open Page in WebKit",
+    "toggleReader": "Show Reader",
     "downloads": "Downloads",
     "mergeAllWindows": "Merge All Windows",
     "nextProfile": "Next Profile",
@@ -194,6 +226,8 @@ enum CommandTable {
     "newGroupWithTabs": "New Group with Tab",
     "cleanUpTabs": "Clean Up Tabs",
     "tidyPins": "Tidy Pins",
+    "sortTabs:site": "Sort Tabs by Site",
+    "sortTabs:title": "Sort Tabs by Title",
     "searchTabs": "Search Tabs…",
     "renameTab": "Rename…",
     "changeTabIcon": "Change Icon…",
@@ -204,6 +238,7 @@ enum CommandTable {
     "reportProblem": "Report a Problem…",
     "keyboardShortcuts": "Keyboard Shortcuts",
     "copyDiagnostics": "Copy Diagnostics",
+    "copyLastFreeze": "Copy Last Freeze",
     "toolTour": "Tool Tour",
     "videoTour": "Video Tour",
     "releaseNotes": "Release Notes",
@@ -242,16 +277,24 @@ enum CommandTable {
     "findInPage": [("f", [.command])],
     "findNext": [("g", [.command])],
     "findPrevious": [("g", [.shift, .command])],
+    "hideElement": [("h", [.shift, .command])],
+    "showHiddenElements": [("u", [.shift, .command])],
     "reload": [("r", [.command])],
     "forceReload": [("r", [.shift, .command])],
     "toggleTabLayout": [("s", [.shift, .command])],
     "toggleSidebar": [("s", [.command]), ("l", [.shift, .command]), ("f", [.shift, .command])],
     "openSplitPane": [("=", [.control, .shift]), ("+", [.control])],
+    "openSplitPaneBelow": [("-", [.control, .shift]), ("_", [.control])],
     "useSelectionForFind": [("e", [.command])],
     "findAndReplace": [("f", [.option, .command])],
     "jumpToSelection": [("j", [.command])],
     "focusNextPane": [("]", [.control, .shift]), ("}", [.control])],
     "focusPreviousPane": [("[", [.control, .shift]), ("{", [.control])],
+    "moveSplitPaneLeft": [("\u{F702}", [.control, .option])],
+    "moveSplitPaneRight": [("\u{F703}", [.control, .option])],
+    "moveSplitPaneUp": [("\u{F700}", [.control, .option])],
+    "moveSplitPaneDown": [("\u{F701}", [.control, .option])],
+    "toggleMinimalism": [("m", [.control, .command])],
     "zoomReset": [("0", [.command])],
     "zoomIn": [("+", [.command]), ("=", [.command])],
     "zoomOut": [("-", [.command])],
@@ -262,8 +305,8 @@ enum CommandTable {
     "viewSource": [("u", [.option, .command])],
     "back": [("[", [.command]), ("\u{F702}", [.command])],
     "forward": [("]", [.command]), ("\u{F703}", [.command])],
-    "nextTab": [("]", [.shift, .command]), ("}", [.command]), ("\u{F703}", [.option, .command]), ("\u{F72D}", [.control]), ("\u{F701}", [.option, .command])],
-    "previousTab": [("[", [.shift, .command]), ("{", [.command]), ("\u{F702}", [.option, .command]), ("\u{F72C}", [.control]), ("\u{F700}", [.option, .command])],
+    "nextTab": [("]", [.shift, .command]), ("}", [.command]), ("\u{F72D}", [.control]), ("\u{F701}", [.option, .command])],
+    "previousTab": [("[", [.shift, .command]), ("{", [.command]), ("\u{F72C}", [.control]), ("\u{F700}", [.option, .command])],
     "selectTab:1": [("1", [.command])],
     "selectTab:2": [("2", [.command])],
     "selectTab:3": [("3", [.command])],
@@ -275,7 +318,10 @@ enum CommandTable {
     "selectLastTab": [("9", [.command])],
     "togglePinnedRow": [("d", [.option, .shift, .command])],
     "bookmarkPage": [("d", [.command])],
+    "toggleReader": [("r", [.option, .command])],
     "downloads": [("j", [.shift, .command]), ("l", [.option, .command])],
+    "nextProfile": [("\u{F703}", [.option, .command])],
+    "previousProfile": [("\u{F702}", [.option, .command])],
     "openSettings": [(",", [.command])],
     "showHistory": [("y", [.command])],
     "clearBrowsingData": [("\u{8}", [.shift, .command])],
@@ -309,7 +355,7 @@ enum CommandTable {
     "std:cut:": [("x", [.command])],
     "std:copy:": [("c", [.command])],
     "std:paste:": [("v", [.command])],
-    "std:pasteAndMatchStyle:": [("v", [.shift, .command])],
+    "std:pasteAndMatchStyle:": [("v", [.shift, .command]), ("v", [.option, .shift, .command])],
     "std:selectAll:": [("a", [.command])],
     "std:showGuessPanel:": [(":", [.command])],
     "std:checkSpelling:": [(";", [.command])],

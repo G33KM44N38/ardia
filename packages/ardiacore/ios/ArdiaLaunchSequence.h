@@ -14,6 +14,16 @@ typedef NS_OPTIONS(NSUInteger, ArdiaLaunchMilestone) {
 @property(class, readonly) ArdiaLaunchSequence *shared;
 
 @property(nonatomic) BOOL engineRunning;
+@property(nonatomic) double mainStartedAt;
+@property(nonatomic) double startupPreparedAt;
+@property(nonatomic) double chromiumEnteredAt;
+@property(nonatomic) double appKitWillFinishAt;
+@property(nonatomic) double appKitDidFinishAt;
+@property(nonatomic) double engineStartedAt;
+@property(nonatomic) double reactNativeStartedAt;
+@property(nonatomic) double earlyWindowShownAt;
+@property(nonatomic, copy, nullable) NSDictionary<NSString *, NSNumber *> *mainUsage;
+@property(nonatomic, copy, nullable) NSDictionary<NSString *, NSNumber *> *engineStartUsage;
 @property(nonatomic, readonly) BOOL launchedHidden;
 @property(nonatomic, readonly) BOOL launchedForDocuments;
 @property(nonatomic, readonly) BOOL shutDown;
@@ -23,6 +33,8 @@ typedef NS_OPTIONS(NSUInteger, ArdiaLaunchMilestone) {
 - (void)appKitFinishedHidden:(BOOL)hidden forDocuments:(BOOL)documents;
 - (void)after:(ArdiaLaunchMilestone)milestones do:(dispatch_block_t)block;
 - (void)engineShutDown;
+
++ (NSDictionary<NSString *, NSNumber *> *)processUsageNow;
 
 @end
 

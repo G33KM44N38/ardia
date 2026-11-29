@@ -1,12 +1,12 @@
 import { create } from "zustand";
 import { startAgentSocket, stopAgentSocket, replyToAgent, grantAgentAccess, revokeAgentAccess, onAgentRequest, onAgentClose, agentAccess, agentStatus, type AgentGrant, type ControlRequest } from "../../platform/automation";
 import { call } from "../../platform/engine";
-import { cliControlStatus, onCliControlChanged } from "../../platform/cli";
+import { controlStatus, onControlChanged } from "../../platform/control";
 import { engineProfile } from "../browser/model";
 import { useBrowser } from "../browser/store";
 import { isEligibleTab } from "./automationWindows";
 import { parseRequest } from "./automationMethods";
-import { capture } from "../telemetry/client";
+import { capture, consentToken, type ConsentToken } from "../telemetry/client";
 
 export type AgentSession = AgentGrant & { connection: number; generation: number; approved: boolean };
 export const useAgentControl = create<{ enabled: boolean; reason: string | null; sessions: AgentSession[]; remembered: AgentGrant[] }>()(() => ({ enabled: false, reason: null, sessions: [], remembered: [] }));
@@ -16,12 +16,15 @@ let started = false;
 const tools = new Set(["connect", "list_profiles", "list_tabs", "open_tab", "close_tab", "snapshot", "click", "fill", "press_key", "scroll", "screenshot", "navigate", "script"]);
 const busy = new Set<number>();
 const closed = new Set<number>();
+const grantConsent = new Map<number, ConsentToken | null>();
 const session = (connection: number) => useAgentControl.getState().sessions.find(s => s.connection === connection && s.generation === generation);
 const profilesOf = () => Object.values(useBrowser.getState().profiles).filter(p => !p.id.startsWith("incognito"));
-const safeURL = (value: unknown) => {
-  if (typeof value !== "string" || value.length > 8192) return false;
-  try { const url = new URL(value); return ["http:", "https:"].includes(url.protocol) && !!url.hostname && !url.username && !url.password; } catch { return false; }
+const webAddress = (value: unknown) => {
+  if (typeof value !== "string" || value.length > 8192) return null;
+  try { const url = new URL(value); return ["http:", "https:"].includes(url.protocol) && !!url.hostname && !url.username && !url.password && url.href.length <= 8192 ? url.href : null; } catch { return null; }
 };
+const safeURL = (value: unknown) => webAddress(value) !== null;
+const OPERATION_FIELDS: Record<string, string[]> = { snapshot: [], screenshot: [], navigate: [], script: ["snapshot", "script"], click: ["snapshot", "ref"], fill: ["snapshot", "ref", "text"], press_key: ["snapshot", "ref", "key"], scroll: ["snapshot", "delta"] };
 const error = (message: string) => ({ error: { code: "refused", message } });
 const reply = (connection: number, id: unknown, result: unknown) => replyToAgent(connection, JSON.stringify({ id, ...result as object }));
 
@@ -29,14 +32,15 @@ export async function setAgentControl(enabled: boolean) {
   const mine = ++revision;
   generation = null;
   closed.clear();
+  grantConsent.clear();
   useAgentControl.setState({ enabled: false, sessions: [], reason: null });
   await stopAgentSocket(enabled);
   await refreshRemembered();
   if (!enabled || mine !== revision) return;
-  const status = await cliControlStatus();
+  const status = await controlStatus();
   if (mine !== revision) return;
   if (useBrowser.getState().settings.cliControl || status.state !== "off") {
-    useAgentControl.setState({ reason: "Turn off command-line control and restart without a DevTools port before enabling scoped agents." });
+    useAgentControl.setState({ reason: "Turn off “Let programs control Ardia” and restart without a DevTools port before enabling scoped agents." });
     return;
   }
   const socket = await startAgentSocket();
@@ -54,6 +58,7 @@ async function refreshRemembered() {
 }
 
 export async function approveAgent(connection: number, profiles: string[], actions: boolean, scripts: boolean, remember = false) {
+  const consent = consentToken();
   const current = session(connection);
   const ids = [...new Set(profiles.filter(id => profilesOf().some(p => p.id === id)))];
   if (!current || current.approved || !ids.length) return;
@@ -62,17 +67,23 @@ export async function approveAgent(connection: number, profiles: string[], actio
   const native = await agentAccess(connection, current.generation, current.authorization, "", "", "connect");
   if (!native?.approved || session(connection) !== current) return;
   useAgentControl.setState(s => ({ sessions: s.sessions.map(a => a === current ? { ...a, ...native, approved: true } : a) }));
+  grantConsent.set(connection, consent);
   await refreshRemembered();
-  capture("agent_control", { action: remember ? "remembered" : "approved", profiles: ids.length, scripts: actions && scripts });
+  capture("agent_control", { action: remember ? "remembered" : "approved", profiles: ids.length, scripts: actions && scripts }, consent);
 }
 
-export async function revokeAgent(connection: number, identity = session(connection)?.identity ?? "") {
+export function revokeAgent(connection: number, identity = session(connection)?.identity ?? "") {
+  return revokeWith(connection, identity, consentToken());
+}
+
+async function revokeWith(connection: number, identity: string, consent: ConsentToken | null) {
+  grantConsent.delete(connection);
   ++viewRevision;
   useAgentControl.setState(s => ({ sessions: s.sessions.filter(a => a.connection !== connection && (!identity || a.identity !== identity)), remembered: s.remembered.filter(a => a.identity !== identity) }));
   const saved = await revokeAgentAccess(connection, identity);
   await refreshRemembered();
   if (!saved) useAgentControl.setState({ reason: "Revocation could not be saved. Agent access is blocked until storage is repaired." });
-  capture("agent_control", { action: "revoked" });
+  capture("agent_control", { action: "revoked" }, consent);
 }
 
 function authorized(connection: number) {
@@ -96,17 +107,17 @@ function tabFor(agent: AgentSession, id: unknown) {
   return tab;
 }
 
-async function dispatch(connection: number, method: string, params: Record<string, unknown>, requestAuthorization?: string) {
+async function dispatch(connection: number, method: string, params: Record<string, unknown>, consent: ConsentToken | null, mayWrite: () => boolean, requestAuthorization?: string) {
   if (method === "connect") {
     const native = await agentAccess(connection, generation!, requestAuthorization ?? "", "", "", "connect");
     if (!native || closed.has(connection) || !useAgentControl.getState().enabled) throw new Error("Connection expired");
     const agent = { ...native, connection, generation: generation!, approved: !!native.approved };
     useAgentControl.setState(s => ({ sessions: [...s.sessions.filter(a => a.connection !== connection), agent] }));
-    if (native.approved) capture("agent_control", { action: "reconnected", profiles: native.profiles.length, scripts: native.scripts });
+    if (native.approved) capture("agent_control", { action: "reconnected", profiles: native.profiles.length, scripts: native.scripts }, consent);
     return { approved: agent.approved, instructions: "Approve this connection in Settings → Advanced → Agents." };
   }
   const agent = authorized(connection);
-  if (requestAuthorization !== agent.authorization) throw new Error("Request authorization changed; retry the request");
+  if (requestAuthorization !== agent.authorization) throw new Error("Request authorization changed; send the request again");
   if (method === "list_profiles" || method === "list_tabs") {
     let available = 0;
     const result: { id: string; name?: string; profile?: string; url?: string; title?: string }[] = [];
@@ -124,23 +135,27 @@ async function dispatch(connection: number, method: string, params: Record<strin
     return result;
   }
   if (method === "open_tab") {
-    if (!agent.actions || typeof params.profile !== "string" || !agent.profiles.includes(params.profile) || !safeURL(params.url)) throw new Error("Profile or destination not allowed");
+    const destination = webAddress(params.url);
+    if (!agent.actions || typeof params.profile !== "string" || !agent.profiles.includes(params.profile) || !destination) throw new Error("Profile or destination not allowed");
     await checkAuthority(agent, params.profile, method);
     const state = useBrowser.getState();
     const window = Object.values(state.windows).find(w => w.kind !== "private" && agent.profiles.includes(w.profileId));
     if (!window) throw new Error("Open an approved profile in a browser window first");
-    const id = state.newTab(window.id, { url: params.url as string, profileId: params.profile, background: true, gated: true });
+    if (!mayWrite()) throw new Error("Connection expired");
+    const id = state.newTab(window.id, { url: destination, profileId: params.profile, background: true, gated: true });
     return { tab: id };
   }
   const tab = tabFor(agent, params.tab);
   if (method === "close_tab") {
     if (!agent.actions) throw new Error("Actions were not approved");
     await checkAuthority(agent, tab.profileId, method);
-    if (tabFor(agent, tab.id).profileId !== tab.profileId) throw new Error("Tab profile changed; retry the request");
+    if (tabFor(agent, tab.id).profileId !== tab.profileId) throw new Error("Tab profile changed; send the request again");
+    if (!mayWrite()) throw new Error("Connection expired");
     useBrowser.getState().closeTab(tab.id);
     return { ok: true };
   }
-  if (!["snapshot", "click", "fill", "press_key", "scroll", "screenshot", "navigate", "script"].includes(method)) throw new Error("Unknown agent tool");
+  const fields = Object.hasOwn(OPERATION_FIELDS, method) ? OPERATION_FIELDS[method]! : null;
+  if (!fields) throw new Error("Unknown agent tool");
   if (!["snapshot", "screenshot"].includes(method) && !agent.actions) throw new Error("Actions were not approved");
   if (method === "script" && (!agent.scripts || typeof params.script !== "string" || params.script.length > 16000)) throw new Error("Page scripts were not approved");
   if (method === "navigate" && !safeURL(params.destination)) throw new Error("Only HTTP and HTTPS destinations are allowed");
@@ -150,10 +165,12 @@ async function dispatch(connection: number, method: string, params: Record<strin
   if (method === "press_key" && !["Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(params.key as string)) throw new Error("Unsupported key");
   if (method === "scroll" && (typeof params.delta !== "number" || !Number.isFinite(params.delta) || Math.abs(params.delta) > 5000)) throw new Error("Scroll delta must be between -5000 and 5000");
   await checkAuthority(agent, tab.profileId, method);
-  return call("engine.agentPage", { ...params, connection, authorization: agent.authorization, stableProfile: tab.profileId, generation: agent.generation, profile: engineProfile(useBrowser.getState(), tab.profileId), tab: tab.id, url: tab.url, operation: method });
+  const destination = method === "navigate" ? { destination: webAddress(params.destination) } : {};
+  return call("engine.agentPage", { ...Object.fromEntries(fields.map(field => [field, params[field]])), ...destination, connection, authorization: agent.authorization, stableProfile: tab.profileId, generation: agent.generation, profile: engineProfile(useBrowser.getState(), tab.profileId), tab: tab.id, url: tab.url, operation: method });
 }
 
 export async function handleAgentRequest(request: ControlRequest) {
+  const consent = consentToken();
   const parsed = parseRequest(request.line);
   if ("error" in parsed) return reply(request.connection, parsed.id, { error: parsed.error });
   const { id, method, params } = parsed;
@@ -162,15 +179,16 @@ export async function handleAgentRequest(request: ControlRequest) {
   busy.add(request.connection);
   const mine = generation;
   try {
-    const status = await cliControlStatus();
+    const status = await controlStatus();
     if (status.state !== "off" || useBrowser.getState().settings.cliControl) { await setAgentControl(false); throw new Error("Global browser control became active; scoped agents stopped"); }
     if (mine !== generation || closed.has(request.connection)) throw new Error("Connection expired");
-    const result = await dispatch(request.connection, method, params, request.authorization);
+    const mayWrite = () => mine === generation && !closed.has(request.connection) && useAgentControl.getState().enabled;
+    const result = await dispatch(request.connection, method, params, consent, mayWrite, request.authorization);
     if (mine !== generation || closed.has(request.connection) || (method !== "connect" && !session(request.connection)?.approved)) return;
     reply(request.connection, id, { result });
-    capture("agent_control", { action: "tool", tool: method });
+    capture("agent_control", { action: "tool", tool: method }, consent);
   } catch (failure) {
-    capture("agent_control", { action: "refused", tool: tools.has(method) ? method : "unknown" });
+    capture("agent_control", { action: "refused", tool: tools.has(method) ? method : "unknown" }, consent);
     reply(request.connection, id, error(failure instanceof Error ? failure.message : "Agent action failed"));
   } finally { busy.delete(request.connection); }
 }
@@ -181,17 +199,19 @@ export function startAgentControl() {
   const initialRevision = revision;
   void refreshRemembered().then(status => { if (status.enabled && revision === initialRevision) return setAgentControl(true); });
   setInterval(() => {
-    for (const agent of useAgentControl.getState().sessions) if (agent.approved && !agent.remembered && agent.expires <= Date.now()) void revokeAgent(agent.connection);
+    const expired = useAgentControl.getState().sessions.filter(agent => agent.approved && !agent.remembered && agent.expires <= Date.now());
+    for (const agent of expired) void revokeWith(agent.connection, agent.identity, grantConsent.get(agent.connection) ?? null);
   }, 15000);
   onAgentRequest(handleAgentRequest);
   onAgentClose( ({ connection }) => {
     closed.add(connection);
+    grantConsent.delete(connection);
     useAgentControl.setState(s => ({ sessions: s.sessions.filter(a => a.connection !== connection) }));
   });
-  onCliControlChanged(status => {
+  onControlChanged(status => {
     if (status.state !== "off" && useAgentControl.getState().enabled) void setAgentControl(false);
   });
-  useBrowser.subscribe(s => {
+  useBrowser.subscribeTo(["settings"], s => {
     if (s.settings.cliControl && useAgentControl.getState().enabled) void setAgentControl(false);
   });
 }

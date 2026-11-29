@@ -1,38 +1,37 @@
 import { StyleSheet, View } from "react-native";
 import { KeyCap, Symbol, Text } from "../ui";
-import { lineHeight, proseLineHeight, space } from "../ui/tokens";
+import { lineHeight, proseLineHeight, space, perLook } from "../ui/tokens";
 import { PostageStamp, PostcardPaper } from "../ntp/PostageStamp";
 import { finishOnboarding, QUESTION_ORDER, useOnboarding } from "../../state/onboarding/onboarding";
 import { SecondaryButton } from "./Buttons";
 import { useOnboardingColors } from "./Parts";
+import { useShortcutHints } from "../../state/commands/commandShortcuts";
+import { OUTRO_COMMANDS, outroShortcuts } from "../../state/onboarding/outroShortcuts";
 import { StepActions, StepLayout } from "./StepLayout";
 import { onboardingType } from "./tokens";
+
 
 export function OutroStep() {
   const colors = useOnboardingColors();
   const picked = useOnboarding((s) => s.picked);
+  const redo = useOnboarding((s) => s.redo);
   const lines = QUESTION_ORDER.flatMap((q) => picked[q] ?? []);
+  const shortcuts = outroShortcuts(useShortcutHints(OUTRO_COMMANDS));
   return (
     <StepLayout
       title={"Welcome to your new\nhome on the internet"}
       subtitle="Everything you set up is saved. Change any of it later in Settings."
       actions={
         <>
-          <StepActions icon="arrow.right" continueTitle="Get Started" onContinue={() => finishOnboarding()} />
-          <SecondaryButton title="Take the Tour" onPress={() => finishOnboarding({ tour: true })} />
+          <StepActions icon="arrow.right" continueTitle={redo ? "Done" : "Get Started"} onContinue={() => finishOnboarding()} holdScroll />
+          {redo ? null : <SecondaryButton title="Take the Tour" onPress={() => finishOnboarding({ tour: true })} />}
         </>
       }
       preview={<Postcard lines={lines} />}
     >
       <View style={{ gap: space.ml }}>
-        {(
-          [
-            ["⌘T", "Open a new tab"],
-            ["⌘L", "Go anywhere from the command bar"],
-            ["⌘S", "Hide the sidebar for more room"],
-          ] as const
-        ).map(([keys, label]) => (
-          <View key={keys} style={{ flexDirection: "row", alignItems: "center", gap: space.l }}>
+        {shortcuts.map(({ command, keys, label }) => (
+          <View key={command} style={{ flexDirection: "row", alignItems: "center", gap: space.l }}>
             <KeyCap keys={[keys]} />
             <Text color={colors.subtitle}>{label}</Text>
           </View>
@@ -58,20 +57,20 @@ function Postcard({ lines }: { lines: string[] }) {
         </Text>
         {shown.length ? (
           <View style={{ gap: space.xs }}>
-            <Text size="caption" color={colors.subtitle} style={CAPTION_LINE}>
+            <Text size="caption" color={colors.subtitle} style={CAPTION_LINE()}>
               {"You picked:"}
             </Text>
             {shown.map((line) => (
               <View key={line} style={{ flexDirection: "row", gap: space.s, alignItems: "flex-start" }}>
                 <Symbol name="checkmark" size={8} weight="bold" color={colors.title} style={{ width: 10, height: lineHeight.caption }} />
-                <Text size="caption" color={colors.title} style={PICKED_LINE}>
+                <Text size="caption" color={colors.title} style={PICKED_LINE()}>
                   {line}
                 </Text>
               </View>
             ))}
           </View>
         ) : (
-          <Text size="small" color={colors.subtitle} style={GREETING}>
+          <Text size="small" color={colors.subtitle} style={GREETING()}>
             {"Glad you're here. Make yourself at home. Your tabs, bookmarks and pins are ready."}
           </Text>
         )}
@@ -90,6 +89,6 @@ function Postcard({ lines }: { lines: string[] }) {
 }
 
 const WELCOME_STAMP = { icon: 46, ring: 44, tilt: -12, ringAt: { right: 32, top: 34 } } as const;
-const CAPTION_LINE = { lineHeight: lineHeight.caption } as const;
-const PICKED_LINE = { flex: 1, lineHeight: lineHeight.caption } as const;
-const GREETING = { lineHeight: proseLineHeight.small } as const;
+const CAPTION_LINE = perLook(() => ({ lineHeight: lineHeight.caption }) as const);
+const PICKED_LINE = perLook(() => ({ flex: 1, lineHeight: lineHeight.caption }) as const);
+const GREETING = perLook(() => ({ lineHeight: proseLineHeight.small }) as const);

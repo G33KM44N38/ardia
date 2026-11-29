@@ -1,14 +1,15 @@
 import type { BrowserState } from "../browser/store";
 import { changedIds } from "../browser/changes";
 import { orderSections, syncGroupOrder, withParent } from "../groups/groups";
-import { familyKeyOf, IDLE_LIVE, inPinnedContainer, newId, pinKeyOf } from "../browser/model";
+import { familyKeyOf, inPinnedContainer, newId, pinKeyOf } from "../browser/model";
 import { frozenOn, hasOwnOrSharedPage, hasPage, holderOfPage, IDLE, isAsleep, wakeOf, withNavigationAt, withWake } from "./pageSession";
 import { chainOf, copyOf, hasDuplicates, keyField, profilesOf, sectionOf, signature, treeOrder, union } from "../pins/pinMirror";
 import { removeTabs, withNewTab } from "./tabs";
-import type { BrowserWindow, Tab, TabGroup } from "../browser/types";
+import type { Tab, TabGroup } from "../browser/types";
 import { pinnedGroupMembers } from "../browser/structure";
 import { isRegularWindow } from "../windows/small";
 import { splitTabIds, withPaneIds } from "../splits/splits";
+import { isPeekTab, peekTabIds } from "../peek/peek";
 
 type Section = ReturnType<typeof sectionOf>;
 
@@ -18,13 +19,14 @@ export const sharesTabs = (s: Pick<BrowserState, "settings">) => !!s.settings?.s
 const listable = (t: Tab) => !t.pin && !!t.url && !t.liveItem;
 
 export function sharedListTab(s: BrowserState, t: Tab): boolean {
-  return sharesTabs(s) && listable(t) && isRegularWindow(s.windows[t.windowId]) && !inPinnedContainer(s, t.id) && s.peeks[t.windowId]?.tabId !== t.id;
+  return sharesTabs(s) && listable(t) && isRegularWindow(s.windows[t.windowId]) && !inPinnedContainer(s, t.id) && !isPeekTab(s, t.id);
 }
 
 function listMember(s: BrowserState): (t: Tab) => boolean {
   const pinnedMembers = pinnedGroupMembers(s.groups);
   const inSplit = new Set(Object.values(s.splits).flatMap((v) => splitTabIds(v)));
-  return (t) => listable(t) && !pinnedMembers.has(t.id) && !inSplit.has(t.id) && s.peeks[t.windowId]?.tabId !== t.id;
+  const peeked = peekTabIds(s.peeks);
+  return (t) => listable(t) && !pinnedMembers.has(t.id) && !inSplit.has(t.id) && !peeked.has(t.id);
 }
 
 const listGroupsOf = (s: Pick<BrowserState, "groups">) => Object.values(s.groups).filter((g) => !g.pinned);
@@ -33,7 +35,7 @@ function listSection(s: BrowserState, windowId: string, profileId: string, membe
   return sectionOf(s, s.windows[windowId]!, profileId, groups, member);
 }
 
-const LIST_FIELDS = ["pin", "profileId", "windowId", "pinKey", "customTitle", "customIcon", "liveItem"] as const;
+const LIST_FIELDS = ["pin", "profileId", "windowId", "pinKey", "customTitle", "customIcon", "tileLetters", "liveItem"] as const;
 function listMayDiffer(s: BrowserState, prev: BrowserState): boolean {
   if (s.windows !== prev.windows || s.groups !== prev.groups || s.splits !== prev.splits || s.peeks !== prev.peeks) return true;
   if (s.tabs === prev.tabs) return false;
@@ -50,7 +52,7 @@ type Leaving = "close" | "keepPages";
 
 const swapIn = (ids: string[], a: string, b: string) => (ids.includes(a) || ids.includes(b) ? ids.map((x) => (x === a ? b : x === b ? a : x)) : ids);
 
-function swapPlaces(s: BrowserState, a: string, b: string): BrowserState {
+export function swapPlaces(s: BrowserState, a: string, b: string): BrowserState {
   const ta = s.tabs[a]!;
   const tb = s.tabs[b]!;
   const key = pinKeyOf(ta);
@@ -123,23 +125,21 @@ function conformList(input: BrowserState, windowId: string, profileId: string, s
   const mine = cur.items.map((i) => i.tab);
   const used = new Set<string>();
   const tabs = { ...s.tabs };
-  const live = { ...s.live };
   let groups = { ...s.groups };
   const byKey = new Map<string, Tab[]>();
   for (const m of mine) byKey.get(pinKeyOf(m))?.push(m) ?? byKey.set(pinKeyOf(m), [m]);
   const reuse = (src: Tab): string => {
     const key = pinKeyOf(src);
     const same = (byKey.get(key) ?? []).filter((m) => !used.has(m.id));
-    const t = same.find(hasPage) ?? same[0];
+    const t = same.find(hasPage) ?? same.find((m) => m.url === src.url) ?? same[0];
     if (!t) {
-      const copy = { ...copyOf(src, windowId, false), page: IDLE, lastActiveAt: src.lastActiveAt };
+      const copy = { ...copyOf(src, windowId, false), page: IDLE, lastActiveAt: src.lastActiveAt, ...(src.restoredAt ? { restoredAt: src.restoredAt } : {}) };
       tabs[copy.id] = copy;
-      live[copy.id] = IDLE_LIVE;
       used.add(copy.id);
       return copy.id;
     }
     used.add(t.id);
-    const patch: Partial<Tab> = { ...keyField(t.id, key), customTitle: src.customTitle, customIcon: src.customIcon };
+    const patch: Partial<Tab> = { ...keyField(t.id, key), customTitle: src.customTitle, customIcon: src.customIcon, tileLetters: src.tileLetters };
     if (!hasOwnOrSharedPage(t)) Object.assign(patch, { url: src.url, title: src.title, favicon: src.favicon });
     if ((Object.keys(patch) as (keyof Tab)[]).some((k) => t[k] !== patch[k])) tabs[t.id] = { ...t, ...patch };
     return t.id;
@@ -152,9 +152,22 @@ function conformList(input: BrowserState, windowId: string, profileId: string, s
   });
 
   const out = mine.filter((t) => !used.has(t.id));
-  const demoted = new Set(leaving === "keepPages" ? out.filter(hasPage).map((t) => t.id) : []);
+  const keptByKey = new Map(placed.map((id) => [pinKeyOf(tabs[id]!), id]));
+  const demoted = new Set<string>();
+  if (leaving === "keepPages") {
+    for (const t of out) {
+      const wake = wakeOf(t);
+      if (hasPage(t)) demoted.add(t.id);
+      else if (wake) {
+        const keptId = keptByKey.get(pinKeyOf(t));
+        const kept = keptId ? tabs[keptId]! : undefined;
+        if (!kept || kept.url !== t.url) demoted.add(t.id);
+        else if (!hasPage(kept) && !wakeOf(kept)) tabs[kept.id] = { ...kept, page: withWake(kept.page, wake) };
+      }
+    }
+  }
   const gone = out.filter((t) => !demoted.has(t.id)).map((t) => t.id);
-  for (const id of demoted) tabs[id] = { ...tabs[id]!, pinKey: undefined };
+  for (const id of demoted) tabs[id] = { ...tabs[id]!, pinKey: keptByKey.has(id) ? newId("tab") : undefined };
   const section = new Set(mine.filter((t) => !demoted.has(t.id)).map((t) => t.id));
   const kept = new Set(placed);
   const followers = new Map<string | null, string[]>();
@@ -201,12 +214,12 @@ function conformList(input: BrowserState, windowId: string, profileId: string, s
 
   const window = { ...w, tabIds: orderSections(ids, tabs, groups) };
   groups = syncGroupOrder(groups, window);
-  let next: BrowserState = { ...s, tabs, live, groups, windows: { ...s.windows, [windowId]: window } };
+  let next: BrowserState = { ...s, tabs, groups, windows: { ...s.windows, [windowId]: window } };
   if (!gone.length) return next;
   return removeTabs(keepShownProfile(next, windowId, gone), gone, false);
 }
 
-function keepShownProfile(s: BrowserState, windowId: string, gone: readonly string[]): BrowserState {
+export function keepShownProfile(s: BrowserState, windowId: string, gone: readonly string[]): BrowserState {
   const w = s.windows[windowId];
   if (!w || !w.tabIds.some((id) => gone.includes(id))) return s;
   const shownHere = w.tabIds.filter((id) => s.tabs[id]?.profileId === w.profileId && !gone.includes(id));
@@ -271,7 +284,8 @@ export function mirrorTabs(s: BrowserState, prev: BrowserState): BrowserState | 
     const before = turnedOn ? [] : ids.filter((id) => isRegularWindow(prev.windows[id]) && profilesOf(prev, prev.windows[id]!).has(profileId));
     const prevMember = listMember(prev);
     const prevGroups = listGroupsOf(prev);
-    const source = before.find((id) => signature(listSection(prev, id, profileId, prevMember, prevGroups)) !== sigs.get(id));
+    const changed = before.filter((id) => signature(listSection(prev, id, profileId, prevMember, prevGroups)) !== sigs.get(id));
+    const source = changed.length === 1 ? changed[0] : undefined;
     const merged = turnedOn ? [...ids].sort((x, y) => s.windowOrder.indexOf(x) - s.windowOrder.indexOf(y)) : [...before, ...ids.filter((id) => !before.includes(id))];
     const spec: Section = source ? sections.get(source)! : union(merged.map((id) => sections.get(id)!), false);
     const want = source ? sigs.get(source)! : null;
@@ -312,31 +326,25 @@ export function unshareTabs(s: BrowserState, prev: BrowserState): BrowserState |
   return gone.length ? removeTabs(next, gone, false) : next;
 }
 
-type KeepsTabs = (w: BrowserWindow | undefined) => boolean;
-
-export function sharedElsewhere(s: BrowserState, t: Tab, keepsTabs: KeepsTabs = isRegularWindow): boolean {
-  if (!sharedListTab(s, t)) return false;
-  const key = pinKeyOf(t);
-  return Object.values(s.tabs).some((x) => x.id !== t.id && x.windowId !== t.windowId && x.profileId === t.profileId && pinKeyOf(x) === key && keepsTabs(s.windows[x.windowId]));
-}
-
-export function tabsClosedWithWindow(s: BrowserState, windowId: string, keepsTabs: KeepsTabs = isRegularWindow): Tab[] {
-  return (s.windows[windowId]?.tabIds ?? []).map((id) => s.tabs[id]).filter((t): t is Tab => !!t && !inPinnedContainer(s, t.id) && !sharedElsewhere(s, t, keepsTabs));
-}
-
-export function sharedLastUsed(s: BrowserState): Map<string, number> | null {
+function sharedLatest(s: BrowserState, at: (t: Tab) => number): Map<string, number> | null {
   if (!sharesTabs(s)) return null;
   const member = listMember(s);
   const out = new Map<string, number>();
   for (const t of Object.values(s.tabs)) {
     if (!isRegularWindow(s.windows[t.windowId]) || !member(t)) continue;
     const key = familyKeyOf(t);
-    out.set(key, Math.max(out.get(key) ?? 0, t.lastActiveAt));
+    out.set(key, Math.max(out.get(key) ?? 0, at(t)));
   }
   return out;
 }
 
+export const sharedLastUsed = (s: BrowserState) => sharedLatest(s, (t) => t.lastActiveAt);
+
+export const sharedRestoredAt = (s: BrowserState) => sharedLatest(s, (t) => t.restoredAt ?? 0);
+
 export const lastUsedOf = (used: Map<string, number> | null, t: Tab) => used?.get(familyKeyOf(t)) ?? t.lastActiveAt;
+
+export const restoredAtOf = (restored: Map<string, number> | null, t: Tab) => restored?.get(familyKeyOf(t)) ?? t.restoredAt ?? 0;
 
 export function sharedTabsIn(tabs: Record<string, Tab>, windowId: string): { elsewhere(t: Tab): boolean; lastUsed(t: Tab): number } {
   const here = new Set<string>();
@@ -359,7 +367,8 @@ export function openTabsByUse(
   o: { profileId: string; windowId: string; shared: boolean },
 ): { tab: Tab; lastActiveAt: number }[] {
   const view = o.shared ? sharedTabsIn(tabs, o.windowId) : null;
+  const peeked = peekTabIds(peeks);
   return Object.values(tabs)
-    .filter((t) => t.profileId === o.profileId && peeks[t.windowId]?.tabId !== t.id && !view?.elsewhere(t))
+    .filter((t) => t.profileId === o.profileId && !peeked.has(t.id) && !view?.elsewhere(t))
     .map((t) => ({ tab: t, lastActiveAt: view ? view.lastUsed(t) : t.lastActiveAt }));
 }

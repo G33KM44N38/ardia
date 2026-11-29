@@ -1,26 +1,27 @@
 import type { EventSubscription } from "expo-modules-core";
+import type { AutomationNative } from "./generated/native";
 
 export type ControlSocketStatus = { state: "on" | "off"; generation: number; path: string; reason?: string };
 export type ControlRequest = { connection: number; generation: number; line: string; authorization?: string };
 
 export type AgentGrant = { identity: string; name: string; profiles: string[]; actions: boolean; scripts: boolean; authorization: string; expires: number; remembered: boolean; approved?: boolean; canRemember?: boolean };
 export type AgentStatus = { enabled: boolean; remembered: AgentGrant[]; storageFailed: boolean };
+export type ControlPeerAsk = { ask: number; name: string; signedBy: string; path: string; identifier: string; remember: boolean; deadline: number };
+export type ControlPeerOutcome = "once" | "halfHour" | "always" | "deny" | "unshown" | "timeout" | "left" | "stopped" | "full" | "quiet" | "unsaved";
+export type ControlPeerAnswer = Extract<ControlPeerOutcome, "once" | "halfHour" | "always" | "deny" | "unshown">;
+export type ControlApproval = { key: string; name: string; signedBy: string; path?: string; added: number; until?: number };
+export type ControlApprovals = { approvals: ControlApproval[]; problem?: string; doorbell?: boolean };
 
-export type AutomationNative = {
-  startAgents(): Promise<ControlSocketStatus>;
-  stopAgents(preservePreference: boolean): Promise<void>;
-  agentStatus(): Promise<AgentStatus>;
-  agentAccess(connection: number, generation: number, revision: string, profile: string, nativeProfile: string, operation: string): Promise<AgentGrant | null>;
-  replyAgent(connection: number, line: string): void;
-  grantAgent(connection: number, generation: number, revision: string, profiles: Record<string, string>, actions: boolean, scripts: boolean, remember: boolean): Promise<boolean>;
-  revokeAgent(connection: number, identity: string): Promise<boolean>;
-  addListener(name: "onAgentRequest", listener: (e: ControlRequest) => void): EventSubscription;
-  addListener(name: "onAgentClose", listener: (e: { connection: number }) => void): EventSubscription;
-  start(): Promise<ControlSocketStatus>;
-  stop(): Promise<void>;
-  reply(connection: number, line: string, ticket: number): void;
-  broadcast(connections: number[], line: string): void;
-  addListener(name: "onRequest", listener: (e: ControlRequest) => void): EventSubscription;
-  addListener(name: "onClose", listener: (e: { connection: number }) => void): EventSubscription;
-  addListener(name: "onWritten", listener: (e: { tickets: number[] }) => void): EventSubscription;
-};
+export type { AutomationNative };
+
+export const DEVTOOLS_ENDPOINT_PROBLEMS = ["off", "unreadable", "stale", "left"] as const;
+export type DevtoolsEndpointProblem = (typeof DEVTOOLS_ENDPOINT_PROBLEMS)[number];
+export type NativeDevtoolsEndpoint = { port: number; generation: number; token: string } | { problem: DevtoolsEndpointProblem };
+
+export type FileArmKind = "upload" | "download";
+export type FileArmState = "armed" | "answered" | "claimed" | "failed" | "expired" | "cleared";
+export type FileArmSpec = { id: string; kind: FileArmKind; tab: string | null; window: string | null; paths: string[]; once: boolean; seconds: number };
+export type FileArmRow = { id: string; kind: FileArmKind; tab: string | null; paths: string[]; folder: boolean; once: boolean; armedAt: number; expiresAt: number; state: FileArmState; reason?: string; landed: string[]; answered: number };
+export type FileArmResult = { ok: true; arm: FileArmRow } | { ok: false; reason: string; path?: string; arm?: string };
+export type FileArmClaim = { ok: true; mode: "automatic" | "prompted" } | { ok: false; reason: string };
+export type PlacedDownload = { ok: true; path: string; bytes: number; sourceLeft?: boolean; sourceLeftAt?: string } | { ok: false; reason: string; stagedPath?: string };

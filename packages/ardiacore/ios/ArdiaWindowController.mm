@@ -36,8 +36,8 @@ void HandOffTab(ArdiaCoreTab *tab) {
   if (!profile) return (void)dispatch_async(dispatch_get_main_queue(), ^{ [tab closeNow]; });
   ArdiaWebView *view = [ArdiaWindowController hostingViewForProfile:profile];
   if (view || !profile.offTheRecord) {
-    if (view && ([view.profile isEqualToString:ardia_host::ProfileName(profile)] ||
-                 ardia_host::IsOffTheRecordOf(profile, view.profile)))
+    if (view && (view.visible || ![ArdiaEvents listens:@"extensions"]) &&
+        ([view.profile isEqualToString:ardia_host::ProfileName(profile)] || ardia_host::IsOffTheRecordOf(profile, view.profile)))
       [view openedTab:tab adoptId:[ArdiaTabRegistry offerTab:tab prefix:@"tab"] disposition:@"foreground"];
     else
       AnnounceStrayTab(tab, 0);
@@ -56,12 +56,25 @@ void HandOffTab(ArdiaCoreTab *tab) {
   BOOL _showInactive;
   BOOL _announced;
   __weak ArdiaCoreTab *_chromeActive;
+  id _willCloseObserver;
 }
 
 + (BOOL)userSees:(NSWindow *)window {
   ArdiaWindowController *controller = [self forNSWindow:window];
   if (!controller || controller.stray || controller.standalone) return YES;
   return [[ArdiaWindowFullScreen ofWindow:controller.coreWindow create:YES] seen];
+}
+
++ (void)reconsiderSightOf:(NSWindow *)window {
+  ArdiaWindowController *controller = [self forNSWindow:window];
+  if (!controller || controller.stray || controller.standalone) return;
+  [[ArdiaWindowFullScreen ofWindow:controller.coreWindow create:YES] reconsiderSight];
+}
+
++ (BOOL)userSeesOnlyThroughWindowServer:(NSWindow *)window {
+  ArdiaWindowController *controller = [self forNSWindow:window];
+  if (!controller || controller.stray || controller.standalone) return NO;
+  return [[ArdiaWindowFullScreen ofWindow:controller.coreWindow create:YES] seenOnlyByWindowServer];
 }
 
 + (instancetype)strayWindowForProfile:(ArdiaCoreProfile *)profile {
@@ -217,14 +230,18 @@ NSMapTable<ArdiaCoreProfile *, ArdiaWindowController *> *StandaloneWindows() {
     _coreWindow = coreWindow;
     coreWindow.delegate = self;
     __weak ArdiaWindowController *weakSelf = self;
-    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification
-                                                    object:coreWindow.window
-                                                     queue:nil
-                                                usingBlock:^(NSNotification *) {
-                                                  if (ArdiaWindowController *c = weakSelf) [ArdiaTabStrip windowClosed:c];
-                                                }];
+    _willCloseObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification
+                                                                         object:coreWindow.window
+                                                                          queue:nil
+                                                                     usingBlock:^(NSNotification *) {
+                                                                       if (ArdiaWindowController *c = weakSelf) [ArdiaTabStrip windowClosed:c];
+                                                                     }];
   }
   return self;
+}
+
+- (void)dealloc {
+  if (_willCloseObserver) [NSNotificationCenter.defaultCenter removeObserver:_willCloseObserver];
 }
 
 - (ArdiaWebView *)viewFor:(ArdiaCoreTab *)tab {
@@ -247,7 +264,7 @@ NSMapTable<ArdiaCoreProfile *, ArdiaWindowController *> *StandaloneWindows() {
 }
 
 - (void)window:(ArdiaCoreWindow *)window didInsertTab:(ArdiaCoreTab *)tab opener:(ArdiaCoreTab *)opener disposition:(NSString *)disposition {
-  [ArdiaTabStrip changedInWindow:self profile:tab.profile];
+  [ArdiaTabStrip changedInWindow:self profile:tab.profile trigger:@"insert"];
   if (_hostChanges > 0) return;
   if (_awaitingApp) {
     __weak ArdiaWindowController *weakSelf = self;
@@ -271,7 +288,7 @@ NSMapTable<ArdiaCoreProfile *, ArdiaWindowController *> *StandaloneWindows() {
 
 - (void)window:(ArdiaCoreWindow *)window didRemoveTab:(ArdiaCoreTab *)tab {
   [ArdiaTabStrip removed:tab fromWindow:self];
-  if (ArdiaCoreProfile *profile = tab.profile) [ArdiaTabStrip changedInWindow:self profile:profile];
+  if (ArdiaCoreProfile *profile = tab.profile) [ArdiaTabStrip changedInWindow:self profile:profile trigger:@"remove"];
   [[self viewFor:tab] tabRemovedFromWindow:window];
   if (_stray || _standalone || _awaitingApp) {
     __weak ArdiaWindowController *weakSelf = self;
@@ -303,8 +320,8 @@ NSMapTable<ArdiaCoreProfile *, ArdiaWindowController *> *StandaloneWindows() {
 
 - (void)window:(ArdiaCoreWindow *)window didActivateTab:(ArdiaCoreTab *)tab {
   if (_awaitingApp) _chromeActive = tab;
-  [ArdiaTabStrip activated:tab inWindow:self];
-  [ArdiaTabStrip changedInWindow:self profile:tab.profile];
+  NSDictionary *note = [ArdiaTabStrip activated:tab inWindow:self];
+  [ArdiaTabStrip changedInWindow:self profile:tab.profile cause:nil note:note];
   [[self viewFor:tab] tabActivatedByChrome:!self.appChanging];
 }
 
@@ -352,7 +369,11 @@ NSMapTable<ArdiaCoreProfile *, ArdiaWindowController *> *StandaloneWindows() {
 }
 
 - (BOOL)window:(ArdiaCoreWindow *)window preHandleKeyEvent:(NSEvent *)event {
-  return (IsReservedKey(event) || IsSecondSidebarKeyPress(event)) && [NSApp.mainMenu performKeyEquivalent:event];
+  if (KeepsReservedKeyInDevTools(window.window, event)) {
+    if (event.type == NSEventTypeKeyDown && !event.isARepeat) [ArdiaEvents emit:@"engine.devToolsKeyKept" data:[[ArdiaConsentStamp begin] onto:@{}]];
+    return NO;
+  }
+  return ArdiaPerformReservedKey(event);
 }
 
 - (BOOL)window:(ArdiaCoreWindow *)window handleKeyEvent:(NSEvent *)event {

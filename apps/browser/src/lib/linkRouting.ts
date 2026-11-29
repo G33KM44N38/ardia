@@ -191,10 +191,6 @@ export function withRouteMoved(routing: LinkRouting, id: string, delta: -1 | 1):
   return { ...routing, routes };
 }
 
-export const withDefaultDestination = (routing: LinkRouting, defaultDestination: RouteDestination): LinkRouting => ({ ...routing, defaultDestination });
-
-export const otherAppsOpenInLittleArdia = (routing: LinkRouting): boolean => routing.defaultDestination.kind === "little";
-
 export const groupRouteKey = (group: { id: string; pinKey?: string | null }): string => group.pinKey ?? group.id;
 
 export type PageLinkRoute = { match: RouteMatch; pattern: string; profile: string | null };

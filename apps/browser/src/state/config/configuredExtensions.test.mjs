@@ -164,7 +164,7 @@ test("native refusals reach warnings and config toasts; removal makes no more re
   await fresh(); t.mock.timers.enable({ apis: ["setTimeout"] }); const w = S().createWindow({ profileId: "default" }); firstWindowCommitted();
   stateOf("").outcome = "blocked"; native.configFolder.files.set("config.json", JSON.stringify({ extensions: [A] })); startConfigFiles(colorRoles);
   t.mock.timers.tick(0); await settle(); const problem = `config.json: extension "${A}" in profile "default" couldn't be added (blocked)`;
-  assert.equal(useToasts.getState().toasts[w].title, problem); assert.ok(warnings.some((line) => line.includes(problem)));
+  assert.equal(useToasts.getState().toasts[w].title, "config.json has a problem"); assert.equal(useToasts.getState().toasts[w].message, problem.slice("config.json: ".length)); assert.ok(warnings.some((line) => line.includes(problem)));
   config.configureExtensions([]); await settle(); assert.deepEqual(applied(), [request("", A)]);
 });
 

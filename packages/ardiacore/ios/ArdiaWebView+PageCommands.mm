@@ -17,6 +17,10 @@ using namespace ardia_runtime;
 }
 
 - (void)emitZoomByUser:(BOOL)user {
+  [self emitZoomByUser:user scroll:nil];
+}
+
+- (void)emitZoomByUser:(BOOL)user scroll:(NSString *)scroll {
   const double zoom = _tab ? _tab.zoomFactor : 1;
   [self emit:@"zoom"
       payload:@{
@@ -25,6 +29,7 @@ using namespace ardia_runtime;
         @"isDefault" : @(fabs(zoom - 1) < 0.001),
         @"pinchScale" : @(_reports.pinchScale ?: 1),
         @"user" : @(user),
+        @"scroll" : scroll ?: @"",
       }];
 }
 
@@ -51,10 +56,14 @@ using namespace ardia_runtime;
 }
 
 - (void)zoomStep:(NSInteger)direction {
+  [self zoomStep:direction scroll:nil];
+}
+
+- (void)zoomStep:(NSInteger)direction scroll:(NSString *)scroll {
   if (!_tab) return;
   const double before = _tab.zoomFactor;
   [_tab zoomStep:(int)direction];
-  if (fabs(_tab.zoomFactor - before) > 1e-6) [self emitZoomByUser:YES];
+  if (fabs(_tab.zoomFactor - before) > 1e-6) [self emitZoomByUser:YES scroll:scroll];
 }
 
 - (void)find:(NSString *)text forward:(BOOL)forward findNext:(BOOL)findNext {
@@ -83,6 +92,7 @@ using namespace ardia_runtime;
                       : [panel isEqualToString:@"toggle"]  ? 40237
                                                            : 0;
   if (command && _tab) [self runChromeCommand:command];
+  else if ([panel isEqualToString:@"network"]) [_tab showDevToolsPanel:panel];
   else [_tab showDevTools];
 }
 
@@ -94,7 +104,12 @@ using namespace ardia_runtime;
   if (command) [self runChromeCommand:command];
 }
 
+- (BOOL)awaitsFirstDocument {
+  return _tab.loading && _tab.committedInitial && !_tab.initialDocumentAccessed;
+}
+
 - (void)executeJavaScript:(NSString *)code {
+  if (self.awaitsFirstDocument) return;
   [_tab executeJavaScript:code frame:nil];
 }
 
@@ -103,17 +118,16 @@ using namespace ardia_runtime;
 }
 
 - (void)evaluate:(NSString *)code completion:(void (^)(NSString *))completion {
-  if (!_tab) return completion(nil);
+  if (!_tab || self.awaitsFirstDocument) return completion(nil);
   [self thawHiddenPage];
   [_tab evaluate:code completion:completion];
 }
 
 - (void)capturePicture:(double)scale completion:(void (^)(NSDictionary<NSString *, id> *))completion {
   NSWindow *window = self.window;
-  if (!_tab || !window || self.hidden) return completion(nil);
-  NSRect inWindow = [self convertRect:self.bounds toView:nil];
-  CGFloat top = NSHeight(window.contentView.frame);
-  NSArray *frame = @[ @(NSMinX(inWindow)), @(top - NSMaxY(inWindow)), @(NSWidth(inWindow)), @(NSHeight(inWindow)) ];
+  if (!_tab || !window || self.hidden || self.awaitsFirstDocument) return completion(nil);
+  const NSRect inRoot = RootRectFromWindow(window, [self convertRect:self.bounds toView:nil]);
+  NSArray *frame = @[ @(NSMinX(inRoot)), @(NSMinY(inRoot)), @(NSWidth(inRoot)), @(NSHeight(inRoot)) ];
   __block BOOL answered = NO;
   void (^answer)(NSDictionary *) = ^(NSDictionary *result) {
     if (answered) return;
@@ -145,6 +159,14 @@ using namespace ardia_runtime;
   [self thawHiddenPage];
   if ([action isEqualToString:@"play"] || [action isEqualToString:@"toggle"]) [_tab grantUserActivationToFrame:_reports.nowPlaying.frame ?: @""];
   [self callFrame:_reports.nowPlaying.frame ?: @"" kind:@"media" json:JSONText(@{@"action" : action ?: @"", @"seconds" : @(seconds)})];
+}
+
+- (void)seekPictureInPictureBy:(double)seconds {
+  [self thawHiddenPage];
+  NSString *json = JSONText(@{@"action" : @"seekPictureInPictureBy", @"seconds" : @(seconds)});
+  NSArray<NSString *> *frames = ScriptFramesOf(_tab).array;
+  if (!frames.count) return [self callFrame:@"" kind:@"media" json:json];
+  for (NSString *frameId in frames) [self callFrame:frameId kind:@"media" json:json];
 }
 
 @end

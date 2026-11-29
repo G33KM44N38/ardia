@@ -89,7 +89,7 @@ test("a split moved into a pinned group stays a split there", () => {
 test("a tab dropped before a split's second pane in window order lands before the whole split", () => {
   reset();
   const { w, a, b, c, d, splitId } = splitWindow();
-  S().movePane(b, 1);
+  S().movePane(b, "right");
   assert.deepEqual(splitTabIdsOf(S().splits[splitId]), [c, b]);
   S().placeTabs([d], { pinned: false, beforeId: c });
   const order = S().windows[w].tabIds;
@@ -343,4 +343,19 @@ test("a link opened into a pinned two-pane split's other pane is pinned in its p
   assert.deepEqual(sidebarEntries(S(), w).pinned.filter((e) => e.startsWith("s:")), [`s:${splitId}`], "still one pinned split row");
   assert.ok(!sidebarEntries(S(), w).pinned.includes(`t:${r.tabId}`) && !sidebarEntries(S(), w).list.includes(`t:${r.tabId}`), "the new pane shows only in the split row");
   assert.deepEqual(panesOf(other), [["b", "e"]], "the other window keeps the split, with the new pane");
+});
+
+test("adding a pane beside a stack left alone in its split keeps both stacked tabs", () => {
+  reset();
+  const { w, b, c, d, splitId } = splitWindow();
+  const below = S().openSplitPane(w, { anchorTabId: c, side: "bottom" });
+  assert.equal(below.ok, true);
+  S().closeTab(b);
+  assert.deepEqual(S().splits[splitId].slots.map((slot) => ("stack" in slot ? slot.stack : slot.tabId)), [c, below.tabId]);
+  assert.equal(S().splits[splitId].orientation, "vertical", "the stack left alone becomes a stacked split of its two panes");
+  const added = S().openSplitPane(w, { tabId: d, anchorTabId: c, side: "bottom" });
+  assert.equal(added.ok, true);
+  assert.deepEqual(splitTabIdsOf(S().splits[splitId]), [c, d, below.tabId]);
+  assert.equal(S().splits[splitId].orientation, "vertical");
+  assert.ok(S().splits[splitId].slots.every((slot) => !("stack" in slot)));
 });

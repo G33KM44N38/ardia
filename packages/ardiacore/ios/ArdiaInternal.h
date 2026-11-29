@@ -40,18 +40,44 @@ void DropHeldEvent(NSString *event, NSString *eventId);
 NSString *AppDisposition(NSString *chromeDisposition);
 
 void InstallActivationGuardsEarly();
+bool HasArmedPanels();
+void SweepFileArmsAtLaunch();
+NSArray<NSURL *> *_Nullable ArmedPanelPicks(NSSavePanel *panel, NSWindow *_Nullable parent, bool *handled, NSString *_Nullable *_Nonnull armId);
 void InstallActivationGuardsLate();
 bool Background();
 void LogActivation(NSString *what);
 void WatchFocusChanges();
+void NotePointer(NSEvent *event, NSString *_Nullable swallowedBy);
+void BeginPressLoop(NSString *name);
+void EndPressLoop();
+void NoteProfileSwitch(ArdiaCoreProfile *profile, NSWindow *_Nullable window);
 NSString *FocusState();
 NSString *PageMoveAt(NSWindow *window, NSPoint point);
+NSString *HoverProbeDev(NSWindow *window, NSString *_Nullable argument);
+NSString *HoverProbeLine();
+void WatchHover();
+inline void KeepHitsWhileClear(NSView *view, bool keep) {
+  if ([view respondsToSelector:NSSelectorFromString(@"setArdiaKeepsHitsWhileClear:")]) [view setValue:@(keep) forKey:@"ardiaKeepsHitsWhileClear"];
+}
+void ReportHoverEpisodeAtQuit();
+bool HoverEpisodeReportedAtQuitOpen();
+NSInteger HoverEpisodeReportedAtQuitSeconds();
+void MarkHoverEpisodeCommittedAtQuit();
+void CancelHoverEpisodeAtQuit();
+void WatchPageCursor();
+NSString *PageCursorDev(NSWindow *window, NSString *_Nullable argument);
+NSString *PaintProbeLine();
+void CheckPaintingAfterProfileSwitch(NSWindow *_Nullable window);
+void WatchPainting();
+NSString *DescribeFocusWindow(NSWindow *_Nullable window);
+void NoteFocusChange(NSString *what, NSWindow *_Nullable window);
 void SetAppActive(bool active);
 void ActToggleFullScreen(NSWindow *window);
 void InstallTestCrashGuard(NSString *_Nullable dataDir);
 
 void OpenPopupWindow(ArdiaCoreTab *tab, ArdiaWebView *_Nullable opener);
 ArdiaCoreWindow *_Nullable PopupWindowForChromeBrowser(ArdiaCoreProfile *profile);
+void ChromeMakesAppWindow(ArdiaCoreProfile *profile);
 bool IsReservedKeyEvent(NSEvent *event);
 bool IsReservedBinding(NSString *key, NSString *unshiftedKey, NSEventModifierFlags modifiers);
 NSUInteger PopupWindowCount();
@@ -63,10 +89,10 @@ ArdiaCoreTab *_Nullable PasswordPromptTab(ArdiaWebView *view, ArdiaCoreTab *_Nul
 }
 
 @interface ArdiaTabStrip (Engine)
-+ (void)changedInWindow:(ArdiaWindowController *)controller profile:(ArdiaCoreProfile *)profile;
-+ (void)changedInWindow:(ArdiaWindowController *)controller profile:(ArdiaCoreProfile *)profile cause:(nullable id)cause;
++ (void)changedInWindow:(ArdiaWindowController *)controller profile:(ArdiaCoreProfile *)profile trigger:(NSString *)trigger;
++ (void)changedInWindow:(ArdiaWindowController *)controller profile:(ArdiaCoreProfile *)profile cause:(nullable id)cause note:(NSDictionary *)note;
 + (void)windowClosed:(ArdiaWindowController *)controller;
-+ (void)activated:(ArdiaCoreTab *)tab inWindow:(ArdiaWindowController *)controller;
++ (NSDictionary *)activated:(ArdiaCoreTab *)tab inWindow:(ArdiaWindowController *)controller;
 + (nullable ArdiaCoreTab *)activeTabInWindow:(ArdiaWindowController *)controller profile:(ArdiaCoreProfile *)profile;
 + (void)removed:(ArdiaCoreTab *)tab fromWindow:(ArdiaWindowController *)controller;
 + (void)setPinned:(BOOL)pinned tab:(ArdiaCoreTab *)tab;
