@@ -2,9 +2,16 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
+#include "base/functional/bind.h"
 #include "base/strings/sys_string_conversions.h"
+#include "chrome/browser/ardia/ac_tab_restore.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
+#include "chrome/browser/performance_manager/policies/cannot_discard_reason.h"
+#include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
+#include "chrome/browser/performance_manager/policies/page_discarding_helper.h"
+#include "chrome/browser/performance_manager/public/user_tuning/user_performance_tuning_manager.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom.h"
 #include "chrome/browser/resource_coordinator/tab_lifecycle_unit_external.h"
@@ -17,6 +24,9 @@
 #include "components/favicon/content/content_favicon_driver.h"
 #include "components/find_in_page/find_tab_helper.h"
 #include "components/find_in_page/find_types.h"
+#include "components/performance_manager/public/graph/graph.h"
+#include "components/performance_manager/public/graph/page_node.h"
+#include "components/performance_manager/public/performance_manager.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
@@ -31,6 +41,7 @@
 #include "ardia/core/ac_autofill_trigger.h"
 #include "ardia/core/ac_browser.h"
 #include "ardia/core/ac_content_hooks.h"
+#include "ardia/core/ac_discard_veto.h"
 #include "ardia/core/ac_extension_view.h"
 #include "ardia/core/ac_page_channel.h"
 #include "ardia/core/ac_password_prompt.h"
@@ -40,6 +51,22 @@
 #import "ardia/core/ardiacore_tab_internal.h"
 
 using ardiacore::NS;
+
+static BOOL OnlySoftDiscardKeeps(NSArray<NSNumber*>* kept) {
+  using performance_manager::policies::CannotDiscardReason;
+  if (!kept.count) {
+    return NO;
+  }
+  for (NSNumber* code in kept) {
+    const int reason = code.intValue;
+    if (reason != static_cast<int>(CannotDiscardReason::kNotificationsEnabled) &&
+        reason != static_cast<int>(CannotDiscardReason::kPinnedTab) &&
+        reason != static_cast<int>(CannotDiscardReason::kBackgroundActivity)) {
+      return NO;
+    }
+  }
+  return YES;
+}
 
 @interface ArdiaCoreInputSuppression : NSObject
 - (instancetype)initWithContents:(content::WebContents*)contents;
@@ -163,14 +190,123 @@ using ardiacore::NS;
   if (!_contents) {
     return NO;
   }
+  ardiacore::TabBridge* asking = ardiacore::TabBridge::FromWebContents(_contents);
+  if (asking && asking->holds_leave_ask()) {
+    return NO;
+  }
   auto* unit =
       resource_coordinator::TabLifecycleUnitExternal::FromWebContents(_contents);
   return unit && unit->DiscardTab(
                      ::mojom::LifecycleUnitDiscardReason::EXTERNAL);
 }
 
+- (NSArray<NSNumber*>*)sleepIfHiddenFor:(NSTimeInterval)seconds {
+  namespace policies = performance_manager::policies;
+  using performance_manager::PerformanceManager;
+  NSArray<NSNumber*>* unavailable = @[ @-1 ];
+  if (!_contents) {
+    return unavailable;
+  }
+  if (_contents->WasDiscarded()) {
+    return @[];
+  }
+  NSMutableArray<NSNumber*>* vetoes = [NSMutableArray array];
+  for (ardiacore::DiscardVeto veto : ardiacore::DiscardVetoesFor(_contents)) {
+    [vetoes addObject:@(static_cast<int>(veto))];
+  }
+  if (!PerformanceManager::IsAvailable()) {
+    return unavailable;
+  }
+  base::WeakPtr<performance_manager::PageNode> page =
+      PerformanceManager::GetPrimaryPageNodeForWebContents(_contents);
+  if (!page) {
+    return unavailable;
+  }
+  performance_manager::Graph* graph = page->GetGraph();
+  auto* eligibility = policies::DiscardEligibilityPolicy::GetFromGraph(graph);
+  auto* discarding = policies::PageDiscardingHelper::GetFromGraph(graph);
+  if (!eligibility || !discarding) {
+    return unavailable;
+  }
+  const auto reason =
+      policies::DiscardEligibilityPolicy::DiscardReason::PROACTIVE;
+  std::vector<policies::CannotDiscardReason> kept_by;
+  policies::CanDiscardResult eligible;
+  {
+    ardiacore::ScopedDiscardVetoBypass chrome_reasons_only;
+    eligible = eligibility->CanDiscardWithCustomRecentVisibilityWindow(
+        page.get(), reason, base::Seconds(seconds), &kept_by);
+  }
+  if (eligible != policies::CanDiscardResult::kEligible || vetoes.count) {
+    NSMutableArray<NSNumber*>* codes = vetoes;
+    for (policies::CannotDiscardReason kept : kept_by) {
+      [codes addObject:@(static_cast<int>(kept))];
+    }
+    return codes.count ? codes : unavailable;
+  }
+  if (!discarding->ImmediatelyDiscardMultiplePages({page.get()}, reason)) {
+    return unavailable;
+  }
+  return @[];
+}
+
+- (NSArray<NSNumber*>*)sleepIfUnusedFor:(NSTimeInterval)seconds {
+  NSArray<NSNumber*>* kept = [self sleepIfHiddenFor:seconds];
+  if (!OnlySoftDiscardKeeps(kept) || ![self discard] || !self.discarded) {
+    return kept;
+  }
+  return @[ @(ardiacore::kSleptPastSoftKeeps) ];
+}
+
 - (BOOL)discarded {
   return _contents && _contents->WasDiscarded();
+}
+
+- (BOOL)unloadKeepingHistory {
+  if (!_contents || !_contents->WasDiscarded() || ardiacore::IsNotifyingAny() ||
+      browser_shutdown::IsTryingToQuit()) {
+    return NO;
+  }
+  BrowserWindowInterface* browser =
+      GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(_contents);
+  ardiacore::TabBridge* bridge = ardiacore::TabBridge::GetOrCreate(_contents);
+  if (!browser || !ardiacore::WindowHost::ForBrowser(browser) ||
+      bridge->closing_after_unload() ||
+      UnloadController::From(browser)->is_attempting_to_close_browser() ||
+      browser->GetTabStripModel()->GetIndexOfWebContents(_contents) ==
+          TabStripModel::kNoTab) {
+    return NO;
+  }
+  if (!ardia::KeepTabHistoryWhenClosed(_contents)) {
+    return NO;
+  }
+  bridge->set_closed_by_host();
+  ardiacore::DeleteTabClosedByHost(_contents, ardiacore::ClosedTabRecord::kNone);
+  return !_contents;
+}
+
+- (NSString*)discardReason {
+  if (!_contents || !_contents->WasDiscarded()) {
+    return nil;
+  }
+  auto* usage = performance_manager::user_tuning::UserPerformanceTuningManager::
+      PreDiscardResourceUsage::FromWebContents(_contents);
+  if (!usage) {
+    return nil;
+  }
+  switch (usage->discard_reason()) {
+    case ::mojom::LifecycleUnitDiscardReason::EXTERNAL:
+      return @"external";
+    case ::mojom::LifecycleUnitDiscardReason::URGENT:
+      return @"urgent";
+    case ::mojom::LifecycleUnitDiscardReason::PROACTIVE:
+      return @"proactive";
+    case ::mojom::LifecycleUnitDiscardReason::SUGGESTED:
+      return @"suggested";
+    case ::mojom::LifecycleUnitDiscardReason::FROZEN_WITH_GROWING_MEMORY:
+      return @"frozen";
+  }
+  return nil;
 }
 
 - (BOOL)frozen {
@@ -356,6 +492,10 @@ using ardiacore::NS;
           TabStripModel::kNoTab) {
     return;
   }
+  if (bridge->asking_before_leaving() && !browser_shutdown::HasShutdownStarted()) {
+    bridge->CloseAfterLeaveAsk();
+    return;
+  }
   bridge->set_closed_by_host();
   if (!browser_shutdown::HasShutdownStarted() &&
       _contents->NeedToFireBeforeUnloadOrUnloadEvents()) {
@@ -365,6 +505,29 @@ using ardiacore::NS;
     return;
   }
   ardiacore::DeleteTabClosedByHost(_contents);
+}
+
+- (BOOL)asksBeforeLeaving {
+  if (!_contents) {
+    return NO;
+  }
+  ardiacore::TabBridge* bridge = ardiacore::TabBridge::FromWebContents(_contents);
+  if (bridge && bridge->asking_before_leaving()) {
+    return YES;
+  }
+  return !(bridge && bridge->closing_after_unload()) &&
+         _contents->NeedToFireBeforeUnload();
+}
+
+- (void)askBeforeLeaving:(void (^)(BOOL leave))answer {
+  if (!self.asksBeforeLeaving) {
+    answer(YES);
+    return;
+  }
+  ardiacore::TabBridge::GetOrCreate(_contents)->AskBeforeLeaving(
+      base::BindOnce(^(bool leave) {
+        answer(leave);
+      }));
 }
 
 - (void)close {
@@ -381,7 +544,12 @@ using ardiacore::NS;
   if (!browser) {
     return;
   }
-  ardiacore::TabBridge::GetOrCreate(_contents)->set_closed_by_host();
+  ardiacore::TabBridge* bridge = ardiacore::TabBridge::GetOrCreate(_contents);
+  if (bridge->asking_before_leaving() && !browser_shutdown::HasShutdownStarted()) {
+    bridge->CloseAfterLeaveAsk();
+    return;
+  }
+  bridge->set_closed_by_host();
   TabStripModel* model = browser->GetTabStripModel();
   int index = model->GetIndexOfWebContents(_contents);
   if (index != TabStripModel::kNoTab) {

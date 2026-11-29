@@ -4,7 +4,6 @@ import { groupRouteKey, LITTLE_ARDIA, RECENT, type LinkRouting, type RouteDestin
 import { useBrowser, type BrowserState } from "../browser/store";
 import { groupLabel } from "../pins/tabGrouping";
 import { lastActiveProfile } from "../windows/small";
-import { routingWorld } from "./placement";
 
 const APP = "Ardia";
 
@@ -77,20 +76,3 @@ export function useDestinationOptions(): DestinationOption[] {
 }
 
 export const useRecentProfileId = (): string => useBrowser(lastActiveProfile);
-
-export function describeOtherAppsDestination(s: BrowserState): string {
-  const d = s.settings.linkRouting.defaultDestination;
-  if (d.kind === "little") {
-    const name = d.profileId && s.profiles[d.profileId]?.name;
-    const where = !d.profileId ? "" : name ? `, in ${name}` : ", in the profile you used last since the chosen one is gone";
-    return `A link from Discord, Slack or Mail opens in Little ${APP}, a small window of its own${where}. ⌘O moves it into ${APP}; closing it throws it away.`;
-  }
-  if (d.kind === "recent") return `A link from Discord, Slack or Mail opens as a new tab in the ${APP} window you used last.`;
-  const profile = s.profiles[d.profileId];
-  if (!profile) return `A link from Discord, Slack or Mail opens as a new tab in the ${APP} window you used last, since that profile is gone.`;
-  if (d.kind === "profile") return `A link from Discord, Slack or Mail opens as a new tab in ${profile.name}.`;
-  if (!routingWorld(s).hasGroup(d.profileId, d.groupKey)) return `A link from Discord, Slack or Mail opens as a new tab in the ${APP} window you used last, since that tab group is gone.`;
-  return `A link from Discord, Slack or Mail opens as a new tab in a tab group of ${profile.name}.`;
-}
-
-export const useOtherAppsDestinationDescription = (): string => useBrowser(describeOtherAppsDestination);

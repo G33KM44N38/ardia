@@ -39,16 +39,13 @@ test("settings left off the allowlist and unknown keys are reported and never ap
   ]);
 });
 
-test("the old openLinksInLittleArdia switch sets linkRouting's default, keeps the routes, and says what replaced it", () => {
+test("openLinksInLittleArdia and linkRouting are both set from config.json, each on its own", () => {
   const routes = [{ id: "r", match: "contains", pattern: "github.com", destination: { kind: "profile", profileId: "default" } }];
-  const current = { ...DEFAULT_SETTINGS, linkRouting: { routes, defaultDestination: { kind: "little" } } };
-  const off = read({ openLinksInLittleArdia: false }, {}, current);
-  assert.deepEqual(off.patch, { linkRouting: { routes, defaultDestination: { kind: "recent" } } });
-  assert.deepEqual(off.problems, ["config.json: openLinksInLittleArdia is now linkRouting's defaultDestination"]);
-  const recent = { ...DEFAULT_SETTINGS, linkRouting: { routes, defaultDestination: { kind: "recent" } } };
-  assert.deepEqual(read({ openLinksInLittleArdia: true }, {}, recent).patch, { linkRouting: { routes, defaultDestination: { kind: "little" } } });
-  const both = read({ openLinksInLittleArdia: false, linkRouting: { routes: [], defaultDestination: { kind: "little" } } }, {}, current);
-  assert.deepEqual(both.patch, { linkRouting: { routes: [], defaultDestination: { kind: "little" } } });
+  const off = read({ openLinksInLittleArdia: false });
+  assert.deepEqual(off.patch, { openLinksInLittleArdia: false });
+  assert.deepEqual(off.problems, []);
+  const both = read({ openLinksInLittleArdia: false, linkRouting: { routes, defaultDestination: { kind: "recent" } } });
+  assert.deepEqual(both.patch, { openLinksInLittleArdia: false, linkRouting: { routes, defaultDestination: { kind: "recent" } } });
 });
 
 test("searchEngine must name an engine that exists, a custom one included", () => {
@@ -95,6 +92,14 @@ test("file shortcuts become stored overrides: \"\" unbinds, the default clears t
   ]);
   assert.deepEqual(read({ shortcuts: { newTab: "⌘T" } }).patch, {}, "the default on a command without an override is no change");
   assert.deepEqual(read({ shortcuts: { newTab: "cmd+y" } }).patch, { shortcuts: { newTab: ["y", "command"] } });
+});
+
+test("per-profile shortcuts read from the file for any profile id, and the profile's own default clears the override", () => {
+  const order = ["default", "p-work"];
+  const { overrides, problems } = configShortcuts("config.json", { "switchProfile:p-work": "alt+2", "switchProfile:default": "ctrl+1", "newLittleArdia:p-later": "cmd+alt+l", "switchProfile:bad id": "alt+3" }, { "switchProfile:default": ["9", "option"] }, { order, mustExist: false });
+  assert.deepEqual(overrides, { "switchProfile:p-work": ["2", "option"], "newLittleArdia:p-later": ["l", "option", "command"] });
+  assert.deepEqual(problems, ["config.json: shortcuts.switchProfile:bad id isn't a command"]);
+  assert.deepEqual(configShortcuts("settings.set", { "switchProfile:p-gone": "alt+2" }, {}, { order, mustExist: true }).problems, ["settings.set: shortcuts.switchProfile:p-gone names a profile that doesn't exist"]);
 });
 
 test("both link modifiers on alt settle on one fixed pair instead of flipping on every reconcile, and the conflict is reported", async () => {
@@ -150,4 +155,13 @@ test("invalid extension lists retain the last desired set and report their exact
     assert.deepEqual(parsed.problems, ["config.json: extensions[1] must be a Chrome Web Store ID (32 lowercase letters a-p)"]);
   }
   assert.equal(readConfig("{", DEFAULT_SETTINGS).extensions, undefined);
+});
+
+test("theme takes a plugin's theme key, and a malformed one is a problem", () => {
+  assert.equal(read({}, { theme: "plugin:reader/dusk" }).theme, "plugin:reader/dusk");
+  for (const theme of ["plugin:Reader/dusk", "plugin:reader/", "plugin:reader/a/b"]) {
+    const { theme: got, problems } = read({}, { theme });
+    assert.equal(got, undefined, theme);
+    assert.equal(problems.length, 1, theme);
+  }
 });

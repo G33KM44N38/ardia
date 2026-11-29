@@ -20,10 +20,12 @@ For the separate approval UI journey, observe current native settings state and 
 
 The oversized screenshot journey requires enough visible image data to exceed the native cap. The owned helper uses a large window and painted pixelated-noise fixtures, and requires an actual size refusal followed by a successful tool on the same approved connection. A valid smaller screenshot is not a product failure.
 
+Two limits differ from upstream's control socket and must survive every merge. The agent socket's replies may be up to `ControlSocket.maxAgentReply` (4 MiB), not the 1 MiB `ControlOutput.maxLine`, so a 1 to 3 MiB screenshot gets through. And the broker forwards the agent's own address string: the app's JavaScript `URL` is React Native's, whose `href` adds a `/` to paths (`/large` becomes `/large/`), so never forward `new URL(x).href`. Node's tests use the standard `URL` and miss this, so `agentControl.test.mjs` stubs a React Native-style `href`.
+
 The CDP launch/doctor used by other browser checks cannot serve scoped MCP; external debugging is deliberately refused. Check the owned PID/start time/binary, mounted source, dedicated socket and actual native CLI status instead. The helper starts a second external-CDP instance only for its negative test.
 
 If the named helper is absent, its first invocation compiles an executable using existing Python development files, python3-config, clang and macOS SDK. Report missing tools without installing them. Direct test clients must receive owned scratch data; their default directory belongs to the installed application.
 
 Inputs use DOM events, not physical mouse events or native shortcuts. Uploads and cross-origin iframe control are unsupported. Agent names are self-reported; this is browser authorization, not an OS sandbox against arbitrary same-user programs. Approved scripts can leave work running after revoke. The standard proof leaves positive script execution, a real one-hour expiry wait, native approval/revoke clicks and the browser Stop button unverified.
 
-Source: `apps/browser/src/state/automation/agentControl.ts:27,46,115`, `apps/browser/src/components/settings/panes/Agents.tsx:8`, `apps/browser/src/components/window/CliControlPill.tsx:18`, `packages/shell/ios/ControlSocket.swift:24`, `packages/ardiacore/ios/ArdiaHost.mm:257`, and `apps/cli/ardia_cli/mcp.py:13`.
+Source: `apps/browser/src/state/automation/agentControl.ts:27,46,115`, `apps/browser/src/components/settings/panes/Agents.tsx:8`, `apps/browser/src/components/window/ControlPill.tsx:19`, `packages/shell/ios/ControlSocket.swift:24`, `packages/ardiacore/ios/ArdiaHost.mm:257`, and `apps/cli/ardia_cli/mcp.py:13`.

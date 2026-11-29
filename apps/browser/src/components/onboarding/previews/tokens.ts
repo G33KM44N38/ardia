@@ -2,22 +2,19 @@ import { curve, duration } from "../../ui/motion";
 import { ink, type ShadowLevel } from "../../ui/tokens";
 
 export const sceneMs = {
-  tabs: 1200,
-  address: 1100,
-  commandBar: 1200,
-  newTab: 1300,
-  newTabPosition: 1100,
-  tidy: 1500,
-  quit: 1500,
-  windows: 1400,
-  appearance: 1200,
+  tabs: 2800,
+  commandBar: 3000,
+  newTab: 3000,
+  newTabPosition: 2800,
+  ctrlTab: 3200,
+  tidy: 3600,
+  quit: 3400,
+  windows: 3800,
+  appearance: 3000,
   style: 1300,
-  siteColor: 1300,
-  switcher: 1300,
-  typed: 1300,
-  block: 1300,
-  links: 1500,
-  autoBadge: 900,
+  siteColor: 2800,
+  block: 3200,
+  links: 4000,
 } as const;
 
 export const mockMotion = {
@@ -33,6 +30,8 @@ export const mockShadow = {
 } satisfies Record<string, ShadowLevel>;
 
 export const mockArt = { blobRadius: 80 } as const;
+
+export const mockSwitcher = { card: 124, shot: 76, label: 24, favicon: 22, labelFavicon: 12, ring: { focused: 2, rest: 1 } } as const;
 
 export const mockNtp = { barTop: 120, barMaxWidth: 520 } as const;
 
@@ -93,4 +92,17 @@ export const mockInk = {
     border: { dark: "#5A5130", light: "#E2D6A8" },
     label: { dark: "#B9A867", light: "#9C8A45" },
   },
+} as const;
+
+export const styleScene = {
+  dark: { skyTop: "#0F1A2C", skyBottom: "#34506E", sun: "#FFB03B", far: "#2F8C78", near: "#1D5E50", sea: "#2468B4", glint: "#7FB4F0" },
+  light: { skyTop: "#6EC1F2", skyBottom: "#F7CDB2", sun: "#FFB627", far: "#5DBF8C", near: "#2C9867", sea: "#2F95DB", glint: "#BDE6FF" },
+} as const;
+
+export const styleSceneMs = { sunLeg: 6500 } as const;
+
+export const styleStage = {
+  tiles: { top: 50, h: 84, gap: 14, count: 3, radius: 18, icon: 30 },
+  field: { top: 156, h: 52, radius: 16 },
+  buttons: { top: 232, size: 50, gap: 12 },
 } as const;

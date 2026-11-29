@@ -7,12 +7,18 @@ import { useBrowser, type BrowserState } from "../browser/store";
 import { engineProfile, isIncognitoProfile } from "../browser/model";
 import type { BookmarkFolder, BookmarkNode, Bookmarks } from "../browser/types";
 import { engineProfiles } from "../profiles/engineProfiles";
-import { onProfilesOpened, openedEngineProfiles, openProfile, profileOpened } from "../profiles/profileLoading";
+import { onProfilesOpened, onProfilesUnloaded, openedEngineProfiles, openProfile, profileOpened } from "../profiles/profileLoading";
 import { migrateLegacyFile } from "../app/legacyFiles";
+import { noteBookmarkSyncDiff } from "../telemetry/bookmarkMoves";
+import { consentToken } from "../telemetry/client";
+import { warnFor } from "../telemetry/logs";
+import { withDeadline } from "../../lib/deadline";
+import { isFields } from "../../lib/decode";
 
 const LEGACY_FILE = "bookmarks.json";
 type LegacyFile = { bookmarks?: { nodes: Bookmarks["nodes"]; roots: Record<string, { bar: string; other: string }> } };
 const LEGACY_KEPT_MS = 10_000;
+const LEGACY_MODEL_WAIT_MS = 30_000;
 const CACHE_FILE = "bookmarks-cache.json";
 const CACHE_SAVE_MS = 2000;
 const store = () => useBrowser.getState();
@@ -25,23 +31,44 @@ type EngineState = {
   busy: boolean;
   needRead: boolean;
   needPush: boolean;
+  unloads: number;
 };
 const engines = new Map<string, EngineState>();
+const isCurrent = (engine: string, state: EngineState) => engines.get(engine) === state;
+const BOOKMARK_WRITE_WAIT_MS = 10_000;
+const BOOKMARKS_CURRENT_WAIT_MS = 15_000;
+const idleWaiters = new Map<string, (() => void)[]>();
+const idle = (state: EngineState | undefined) => !state?.shadow || (!state.busy && !state.needPush && !state.needRead);
+
+function wakeIdle(engine: string) {
+  const waiting = idleWaiters.get(engine);
+  if (!waiting || !idle(engines.get(engine))) return;
+  idleWaiters.delete(engine);
+  for (const wake of waiting) wake();
+}
+
+export function bookmarksWritten(engine: string, deadlineMs = BOOKMARK_WRITE_WAIT_MS): Promise<boolean> {
+  if (idle(engines.get(engine))) return Promise.resolve(true);
+  const written = new Promise<boolean>((resolve) => {
+    const waiting = idleWaiters.get(engine) ?? [];
+    waiting.push(() => resolve(true));
+    idleWaiters.set(engine, waiting);
+  });
+  return withDeadline(written, deadlineMs, false);
+}
+
 const stateOf = (engine: string) => {
   let state = engines.get(engine);
-  if (!state) engines.set(engine, (state = { shadow: null, shown: null, busy: false, needRead: false, needPush: false }));
+  if (!state) engines.set(engine, (state = { shadow: null, shown: null, busy: false, needRead: false, needPush: false, unloads: 0 }));
   return state;
 };
 let legacyMoved = false;
 let adopting = false;
+let syncing = false;
 
 function adopt(engine: string, flat: Flat, { ready = legacyMoved } = {}) {
   adopting = true;
-  try {
-    adoptNow(engine, flat, ready);
-  } finally {
-    adopting = false;
-  }
+  try { adoptNow(engine, flat, ready); } finally { adopting = false; }
 }
 
 function adoptNow(engine: string, flat: Flat, ready: boolean) {
@@ -68,18 +95,24 @@ function adoptNow(engine: string, flat: Flat, ready: boolean) {
 }
 
 async function sendOps(engine: string, ops: BookmarkOp[]): Promise<boolean> {
+  const consent = consentToken();
   try {
     const result = await applyBookmarkOps(engine, ops);
     return !result.skipped && !result.invalid.length;
   } catch (error) {
-    console.warn("[bookmarks] couldn't save to Chrome", error);
+    warnFor(consent, "[bookmarks] couldn't save to Chrome", error);
     return false;
   }
 }
 
 async function readTree(engine: string, state: EngineState) {
+  const unloads = state.unloads;
+  const left = () => state.unloads !== unloads || !isCurrent(engine, state);
   await watchBookmarks(engine);
-  const fetched = flatFromEngine(await bookmarkTree(engine), engine);
+  if (left()) return;
+  const tree = await bookmarkTree(engine);
+  if (left()) return;
+  const fetched = flatFromEngine(tree, engine);
   const base = state.shadow ?? state.shown ?? flatFromStore({ nodes: {} }, engine);
   const edits = bookmarkOps(base, flatFromStore(store().bookmarks, engine), engine);
   const merged = edits.length ? applyOps(fetched, edits, engine) : fetched;
@@ -87,7 +120,9 @@ async function readTree(engine: string, state: EngineState) {
   state.shown = null;
   adopt(engine, merged);
   if (!edits.length) return;
-  if (await sendOps(engine, edits)) state.shadow = merged;
+  const sent = await sendOps(engine, edits);
+  if (state.unloads !== unloads) return;
+  if (sent) state.shadow = merged;
   else state.needRead = true;
 }
 
@@ -95,9 +130,14 @@ async function pushTree(engine: string, state: EngineState) {
   if (!state.shadow) return;
   const desired = flatFromStore(store().bookmarks, engine);
   if (!desired.nodes.size) return;
+  const started = Date.now();
   const ops = bookmarkOps(state.shadow, desired, engine);
+  noteBookmarkSyncDiff(Date.now() - started);
   if (!ops.length) return;
-  if (await sendOps(engine, ops)) state.shadow = desired;
+  const unloads = state.unloads;
+  const sent = await sendOps(engine, ops);
+  if (state.unloads !== unloads) return;
+  if (sent) state.shadow = desired;
   else state.needRead = true;
 }
 
@@ -105,9 +145,10 @@ function work(engine: string) {
   const state = stateOf(engine);
   if (state.busy) return;
   state.busy = true;
+  const consent = consentToken();
   void (async () => {
     try {
-      while (state.needRead || state.needPush) {
+      while ((state.needRead || state.needPush) && isCurrent(engine, state)) {
         if (state.needRead) {
           state.needRead = false;
           state.needPush = false;
@@ -118,9 +159,10 @@ function work(engine: string) {
         }
       }
     } catch (error) {
-      console.warn(`[bookmarks] couldn't read ${engine || "the default profile"}'s bookmarks`, error);
+      warnFor(consent, `[bookmarks] couldn't read ${engine || "the default profile"}'s bookmarks`, error);
     } finally {
       state.busy = false;
+      wakeIdle(engine);
     }
   })();
 }
@@ -143,8 +185,6 @@ const CACHE_VERSION = 1;
 const CACHE_MIGRATIONS: Migrations = {};
 
 type CacheDoc = { trees: Record<string, BookmarkNode[]> };
-
-const isFields = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 const isCachedNode = (n: unknown): n is BookmarkNode =>
   isFields(n) &&
@@ -211,9 +251,10 @@ function saveCache() {
   }
 }
 
-export const migrateBookmarksFile = ({ keepMs = LEGACY_KEPT_MS } = {}) => migrateLegacyFile(LEGACY_FILE, "bookmarks", moveBookmarks, keepMs);
+export const migrateBookmarksFile = ({ keepMs = LEGACY_KEPT_MS, modelWaitMs = LEGACY_MODEL_WAIT_MS } = {}) =>
+  migrateLegacyFile(LEGACY_FILE, "bookmarks", (file: LegacyFile) => moveBookmarks(file, modelWaitMs), keepMs);
 
-async function moveBookmarks(file: LegacyFile) {
+async function moveBookmarks(file: LegacyFile, modelWaitMs: number) {
   const b = file.bookmarks ?? { nodes: {}, roots: {} };
   const s = store();
   const done = new Set<string>();
@@ -241,19 +282,39 @@ async function moveBookmarks(file: LegacyFile) {
     walk(roots.bar, "bar");
     walk(roots.other, "other");
     if (!ops.length) continue;
+    const loaded = await withDeadline(bookmarkTree(engine).then(() => true), modelWaitMs, false);
+    if (!loaded) throw new Error(`Chrome's bookmarks for ${engine || "the default profile"} didn't load within ${modelWaitMs / 1000} s`);
     const result = await applyBookmarkOps(engine, ops);
     if (result.skipped) throw new Error(`${result.skipped} of ${ops.length} bookmarks couldn't be added`);
   }
 }
 
+export function bookmarksCurrent(engine: string, waitMs = BOOKMARKS_CURRENT_WAIT_MS): Promise<boolean> {
+  const read = () => !syncing || !!engines.get(engine)?.shadow;
+  if (read()) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const finish = (current: boolean) => {
+      clearTimeout(timer);
+      stop();
+      resolve(current);
+    };
+    const timer = setTimeout(() => finish(false), waitMs);
+    const stop = useBrowser.subscribeTo(["bookmarks"], () => {
+      if (read()) finish(true);
+    });
+    openProfile(engine);
+  });
+}
+
 export function startBookmarks() {
+  syncing = true;
   for (const [engine, flat] of Object.entries(launchTrees())) {
     if (!engineProfiles(store()).includes(engine)) continue;
     stateOf(engine).shown = flat;
     adopt(engine, flat, { ready: false });
   }
   const changes = onBookmarksChanged((engine) => {
-    if (stateOf(engine).shadow) read(engine);
+    if (engines.get(engine)?.shadow) read(engine);
   });
   let stopped = false;
   void migrateBookmarksFile().then((result) => {
@@ -261,10 +322,23 @@ export function startBookmarks() {
     if (!stopped) for (const engine of openedEngineProfiles(store())) read(engine);
   });
   const opened = onProfilesOpened((now) => {
-    for (const engine of now) if (!stateOf(engine).shadow && !stateOf(engine).busy) read(engine);
+    for (const engine of now) if (!stateOf(engine).shadow) read(engine);
   });
-  const stop = useBrowser.subscribe((s, prev) => {
+  const unloaded = onProfilesUnloaded((now) => {
+    for (const engine of now) {
+      const state = stateOf(engine);
+      state.unloads++;
+      state.shown = state.shadow ?? state.shown;
+      state.shadow = null;
+      state.needRead = false;
+      state.needPush = false;
+      wakeIdle(engine);
+    }
+  });
+  const stop = useBrowser.subscribeTo(["profiles", "bookmarks"], (s, prev) => {
     if (s.profiles !== prev.profiles) {
+      const inStore = engineProfiles(s);
+      for (const engine of engines.keys()) if (!inStore.includes(engine)) engines.delete(engine);
       for (const engine of openedEngineProfiles(s)) if (!stateOf(engine).shadow && !stateOf(engine).busy) read(engine);
     }
     if (s.bookmarks !== prev.bookmarks) {
@@ -275,18 +349,21 @@ export function startBookmarks() {
   });
   return () => {
     stopped = true;
+    syncing = false;
     clearTimeout(cacheTimer);
     if (cacheTimer) saveCache();
     cacheTimer = undefined;
     changes.remove();
     opened();
+    unloaded();
     stop();
     engines.clear();
+    for (const engine of [...idleWaiters.keys()]) wakeIdle(engine);
     legacyMoved = false;
   };
 }
 
-export function editedUnopened(before: Bookmarks, s: Pick<BrowserState, "bookmarks" | "profiles">): string[] {
+function editedUnopened(before: Bookmarks, s: Pick<BrowserState, "bookmarks" | "profiles">): string[] {
   const unopened = engineProfiles(s).filter((engine) => !profileOpened(engine));
   if (!unopened.length || before.nodes === s.bookmarks.nodes) return [];
   const byRoot = new Map<string, string>();

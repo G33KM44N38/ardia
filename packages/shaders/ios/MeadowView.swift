@@ -1,10 +1,14 @@
+import ArdiaCore
 import ExpoModulesCore
 import WebKit
 
 final class MeadowView: ExpoView {
   let onTone = EventDispatcher()
+  let onReady = EventDispatcher()
+  let onBoom = EventDispatcher()
 
   private let clip = NSView()
+  private let pageHost = NSView()
   private let poster = NSView()
   private var posterChoice: MeadowPoster?
   private var posterImage: CGImage?
@@ -14,6 +18,13 @@ final class MeadowView: ExpoView {
   private var pageNight = false
   var night = false {
     didSet { if night != oldValue { nightChanged() } }
+  }
+  var creeper = false {
+    didSet {
+      guard creeper != oldValue, webView != nil else { return }
+      tearDown()
+      load()
+    }
   }
   private var timeline: [String: Double] = [:]
   private let created = CACurrentMediaTime()
@@ -28,10 +39,12 @@ final class MeadowView: ExpoView {
     super.init(appContext: appContext)
     clip.wantsLayer = true
     clip.layer?.masksToBounds = true
+    NotificationCenter.default.addObserver(self, selector: #selector(interfaceScaleDidChange), name: .ArdiaInterfaceScaleDidChange, object: nil)
     poster.wantsLayer = true
     poster.layer?.contentsGravity = .resize
     clip.addSubview(poster)
     addSubview(clip)
+    addSubview(pageHost)
   }
 
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -41,8 +54,20 @@ final class MeadowView: ExpoView {
   override func setFrameSize(_ newSize: NSSize) {
     super.setFrameSize(newSize)
     clip.frame = bounds
-    webView?.frame = bounds
+    fitPage()
     placePoster()
+  }
+
+  @objc private func interfaceScaleDidChange() {
+    fitPage()
+  }
+
+  private func fitPage() {
+    pageHost.frame = bounds
+    InterfaceScale.fitPageHost(pageHost)
+    guard let webView else { return }
+    webView.frame = pageHost.bounds
+    if webView.pageZoom != InterfaceScale.scale { webView.pageZoom = InterfaceScale.scale }
   }
 
   override func viewDidMoveToWindow() {
@@ -70,7 +95,7 @@ final class MeadowView: ExpoView {
     config.preferences.javaScriptCanOpenWindowsAutomatically = false
     config.preferences.isElementFullscreenEnabled = false
     config.mediaTypesRequiringUserActionForPlayback = .all
-    let webView = WKWebView(frame: bounds, configuration: config)
+    let webView = WKWebView(frame: pageHost.bounds, configuration: config)
     webView.navigationDelegate = messages
     webView.allowsMagnification = false
     webView.allowsBackForwardNavigationGestures = false
@@ -78,13 +103,14 @@ final class MeadowView: ExpoView {
     webView.isInspectable = false
     webView.setAccessibilityElement(false)
     webView.alphaValue = 0
-    addSubview(webView)
+    pageHost.addSubview(webView)
     self.webView = webView
+    fitPage()
     self.messages = messages
     Self.live = self
     timeline = [:]
     mark("created")
-    let opening = URL(string: night ? "#night" : "#day", relativeTo: page)?.absoluteURL ?? page
+    let opening = URL(string: (night ? "#night" : "#day") + (night && creeper ? "-creeper" : ""), relativeTo: page)?.absoluteURL ?? page
     webView.loadFileURL(opening, allowingReadAccessTo: bundle.bundleURL)
     placePoster()
   }
@@ -150,6 +176,7 @@ final class MeadowView: ExpoView {
       ready = true
       mark("firstFrame")
       sendNight()
+      onReady([:])
       NSAnimationContext.runAnimationGroup({ context in
         context.duration = Self.handoff
         context.timingFunction = CAMediaTimingFunction(controlPoints: 0.37, 0, 0.63, 1)
@@ -157,6 +184,8 @@ final class MeadowView: ExpoView {
       }, completionHandler: { [weak self] in
         self?.poster.isHidden = true
       })
+    case "boom":
+      onBoom([:])
     case "tone":
       guard let tone = body["tone"] as? String else { return }
       onTone(["tone": tone, "halo": (body["halo"] as? Double) ?? 0])

@@ -3,8 +3,8 @@ import { Button, ContextMenuArea, Group, PopUp, space, Symbol, Text, TextField, 
 import { showMenu } from "../../../state/app/system";
 import { updateSettings } from "../../../state/settings/actions";
 import { decodeDestination, encodeDestination, useDestinationOptions, useLinkRouting, useRecentProfileId, withCurrentDestination } from "../../../state/linkRouting/hooks";
-import { MAX_LINK_ROUTES, newLinkRouteId, withDefaultDestination, withoutRoute, withRoute, withRouteChanged, withRouteMoved, type LinkRoute, type RouteMatch } from "../../../lib/linkRouting";
-import { Row, SectionHeader } from "../Form";
+import { MAX_LINK_ROUTES, newLinkRouteId, withoutRoute, withRoute, withRouteChanged, withRouteMoved, type LinkRoute, type RouteMatch } from "../../../lib/linkRouting";
+import { SectionHeader } from "../Form";
 
 const APP = "Ardia";
 
@@ -13,21 +13,7 @@ const MATCH_OPTIONS: Option<RouteMatch>[] = [
   { value: "equals", title: "Is equal to" },
 ];
 
-export function OtherAppsDestinationPopUp({ minWidth = 190 }: { minWidth?: number }) {
-  const routing = useLinkRouting();
-  const options = withCurrentDestination(useDestinationOptions(), routing.defaultDestination);
-  return (
-    <PopUp
-      value={encodeDestination(routing.defaultDestination)}
-      options={options}
-      onChange={(v) => updateSettings({ linkRouting: withDefaultDestination(routing, decodeDestination(v)) })}
-      minWidth={minWidth}
-      accessibilityLabel="Open links from other apps in"
-    />
-  );
-}
-
-export function LinksPane() {
+export function LinkRoutesSection() {
   const routing = useLinkRouting();
   const options = useDestinationOptions();
   const recentProfileId = useRecentProfileId();
@@ -35,7 +21,7 @@ export function LinksPane() {
     updateSettings({ linkRouting: withRoute(routing, { id: newLinkRouteId(), match: "contains", pattern: "", destination: { kind: "profile", profileId: recentProfileId } }) });
   return (
     <View>
-      <SectionHeader anchor="links.routes" title="Air Traffic Control" action={<Button title="New Route" icon="plus" onPress={addRoute} disabled={routing.routes.length >= MAX_LINK_ROUTES} />} />
+      <SectionHeader anchor="automations.linkRoutes" action={<Button title="New Route" icon="plus" onPress={addRoute} disabled={routing.routes.length >= MAX_LINK_ROUTES} />} />
       <Group>
         {routing.routes.length === 0 ? (
           <EmptyRoutes />
@@ -44,13 +30,6 @@ export function LinksPane() {
             <RouteRow key={route.id} route={route} options={withCurrentDestination(options, route.destination)} position={i + 1} last={i === routing.routes.length - 1} />
           ))
         )}
-      </Group>
-
-      <SectionHeader title="Links from other apps" />
-      <Group>
-        <Row anchor="links.otherApps">
-          <OtherAppsDestinationPopUp />
-        </Row>
       </Group>
     </View>
   );

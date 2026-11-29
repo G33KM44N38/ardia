@@ -3,11 +3,17 @@ import { translation } from "../../platform/text";
 import { create } from "zustand";
 import { webviews } from "../../platform/webviews";
 import { useBrowser } from "../browser/store";
-import { changedIds } from "../browser/changes";
+import { liveOf, onLiveChange } from "../tabs/tabLive";
 import { incognitoOriginal, isIncognitoProfile } from "../browser/model";
 import { hideKeyedToast, showToast } from "../app/toasts";
-import { translatorCall, type Passage } from "./pageTranslator";
+import { translatorCall } from "./pageTranslator";
+import { stopDocumentWatch, watchDocument } from "./documentWatch";
+import { drainPassages, PACK_PASSAGES, PASSAGE_RETRIES, type PageBatch, type Passage, type Translated } from "./translateDrain";
 import { errorText } from "../../lib/errors";
+import { capture, consentToken, type ConsentToken } from "../telemetry/client";
+import { noteWebKitCount } from "../telemetry/engineSwitchCounts";
+import { tabEngine } from "../engines/engines";
+import { translatePageMenu } from "./translateMenu";
 
 export { translation } from "../../platform/text";
 
@@ -19,7 +25,8 @@ const stateOf = (tabId: string) => useTranslate.getState()[tabId] ?? IDLE;
 const set = (tabId: string, state: TranslateState) => useTranslate.setState({ [tabId]: state });
 const toIdle = (tabId: string) => set(tabId, { status: "idle", source: stateOf(tabId).source });
 function setSource(tabId: string, source: string | null) {
-  if (stateOf(tabId).status === "idle") set(tabId, { status: "idle", source });
+  const current = stateOf(tabId);
+  if (current.status === "idle" && current.source !== source) set(tabId, { status: "idle", source });
 }
 export const isTranslated = (tabId: string) => stateOf(tabId).status !== "idle";
 export function translationTarget(tabId: string): string | null {
@@ -27,14 +34,29 @@ export function translationTarget(tabId: string): string | null {
   return state.status === "idle" ? null : state.target;
 }
 export const useTranslateState = (tabId: string) => useTranslate((s) => s[tabId] ?? IDLE);
+export const useTranslatePageMenu = (tabId: string) => useTranslate((s) => translatePageMenu(s[tabId]));
 
-const BATCH = 8;
-const BATCH_CHARS = 2000;
+const IN_FLIGHT = 2;
 const FOLLOW_MS = 600;
+const DOCUMENT_POLL_MS = 250;
 const PROGRESS_AFTER_MS = 1200;
 const PROGRESS_TOAST = "translate-progress";
 
-export function baseLanguage(language: string): string {
+type TranslateStage = "detect" | "start" | "collect" | "model" | "apply" | "follow";
+const stages: Record<string, TranslateStage | undefined> = {};
+const atStage = (tabId: string, stage: TranslateStage) => void (stages[tabId] = stage);
+
+export function translateCrashContext(tabId: string) {
+  const all = Object.values(useTranslate.getState());
+  return {
+    translate: stateOf(tabId).status,
+    translate_stage: stateOf(tabId).status === "idle" ? null : (stages[tabId] ?? null),
+    translating_tabs: all.filter((s) => s?.status === "translating").length,
+    translated_tabs: all.filter((s) => s?.status === "translated").length,
+  };
+}
+
+function baseLanguage(language: string): string {
   const [lang = "", second] = language.split(/[-_]/);
   if (lang.toLowerCase() === "zh") return second && /^(hant|tw|hk|mo)$/i.test(second) ? "zh-Hant" : "zh-Hans";
   return lang.toLowerCase();
@@ -72,19 +94,27 @@ export function setNeverTranslate(tabId: string, never: boolean) {
 
 type Sample = { lang: string; text: string; active: boolean };
 
+function sampleOf(raw: unknown): Sample | null {
+  if (!raw || typeof raw !== "object") return null;
+  const { lang, text, active } = raw as Record<string, unknown>;
+  return { lang: typeof lang === "string" ? lang : "", text: typeof text === "string" ? text.slice(0, 3000) : "", active: active === true };
+}
+
 async function pageLanguage(tabId: string): Promise<{ language: string | null; active: boolean } | null> {
-  const sample = await webviews.get(tabId)?.evaluate<Sample>(translatorCall("sample"));
+  if (stateOf(tabId).status !== "idle") atStage(tabId, "detect");
+  const sample = sampleOf(await webviews.get(tabId)?.evaluate<unknown>(translatorCall("sample")));
   if (!sample || !translation) return null;
   const detected = sample.text.length >= 40 ? await translation.detect(sample.text.slice(0, 3000)) : null;
-  return { language: detected ?? (sample.lang ? String(sample.lang).slice(0, 20) : null), active: !!sample.active };
+  return { language: detected ?? (sample.lang ? sample.lang.slice(0, 20) : null), active: sample.active };
 }
 
 async function detect(tabId: string) {
   const tab = useBrowser.getState().tabs[tabId];
   if (!translation || !tab || !translatableHost(tab.url)) return set(tabId, IDLE);
+  const before = stateOf(tabId);
   const page = await pageLanguage(tabId);
   if (!page) return;
-  if (!page.active && stateOf(tabId).status === "translated") toIdle(tabId);
+  if (!page.active && before.status !== "idle" && holds(tabId, before.token)) toIdle(tabId);
   if (isNeverTranslated(tab.profileId, tab.url)) return setSource(tabId, null);
   const mine = new Set(languages().map(baseLanguage));
   const source = page.language && !mine.has(baseLanguage(page.language)) ? page.language : null;
@@ -92,53 +122,95 @@ async function detect(tabId: string) {
   setSource(tabId, source);
 }
 
-type Batch = { passages: Passage[]; more: boolean; gone: boolean; done: number; total: number };
+type BlockTranslator = Pick<NonNullable<typeof translation>, "translateBlocks">;
 
-type Translated = [number, string | null];
+const textsOf = ([, pieces]: Passage) => pieces.map(([, text]) => text);
+const nothing = ([, pieces]: Passage): Translated[] => pieces.map(([id]): Translated => [id, null]);
 
-async function translatePassages(source: string, target: string, passages: Passage[]): Promise<Translated[]> {
-  const texts = passages.map(([, pieces]) => pieces.map(([, text]) => text));
-  const whole = await translation!.translateBlocks(source, target, texts);
-  const out: Translated[] = [];
-  const loose: [number, string][] = [];
-  passages.forEach(([, pieces], i) => {
-    const parts = whole[i];
-    if (parts && parts.length === pieces.length) pieces.forEach(([id], j) => out.push([id, parts[j] ?? ""]));
-    else loose.push(...pieces);
+const onLastTry = (passages: Passage[]) => passages.filter(([, , attempt = 0]) => attempt >= PASSAGE_RETRIES).length;
+
+export async function translatePack(model: BlockTranslator, source: string, target: string, pack: Passage[], token: string, progress: { unlinked: number; failed: number }, live: () => boolean): Promise<Translated[]> {
+  const answers = await model.translateBlocks(source, target, pack.map(textsOf), token).catch((error: unknown) => {
+    if (live()) progress.failed += onLastTry(pack);
+    throw error;
   });
-  if (loose.length) {
-    const texts = await translation!.translate(source, target, loose.map(([, text]) => text));
-    loose.forEach(([id], i) => out.push([id, texts[i] ?? null]));
+  const out: Translated[] = [];
+  const unlinked: Passage[] = [];
+  pack.forEach((passage, i) => {
+    const [, pieces] = passage;
+    const parts = answers[i];
+    if (Array.isArray(parts) && parts.length === pieces.length && parts.every((part) => typeof part === "string")) out.push(...pieces.map(([id], j): Translated => [id, parts[j]!]));
+    else if (pieces.length > 1 && live()) unlinked.push(passage);
+    else out.push(...nothing(passage));
+  });
+  if (unlinked.length) {
+    progress.unlinked += unlinked.length;
+    const pieces = unlinked.flatMap(([, p]) => p);
+    const single = await model.translateBlocks(source, target, pieces.map(([, text]) => [text]), token).catch((error: unknown) => {
+      if (!out.some(([, text]) => text !== null)) {
+        if (live()) progress.failed += onLastTry(pack);
+        throw error;
+      }
+      return pieces.map(() => null);
+    });
+    out.push(...pieces.map(([id], i): Translated => {
+      const text = Array.isArray(single[i]) ? single[i]![0] : null;
+      return [id, typeof text === "string" ? text : null];
+    }));
   }
+  const answered = new Set(out.filter(([, text]) => text !== null).map(([id]) => id));
+  const unanswered = pack.filter(([, pieces]) => !pieces.some(([id]) => answered.has(id)));
+  if (live()) progress.failed += onLastTry(unanswered);
+  if (live() && unanswered.length === pack.length) throw new Error("the Mac's translation model didn't answer");
   return out;
 }
 
-async function drain(tabId: string, token: string, onProgress?: (done: number, total: number) => void): Promise<boolean> {
-  for (;;) {
-    const current = stateOf(tabId);
+type Progress = { applied: number; unlinked: number; failed: number; packs: number; firstAppliedAt: number | null; failedStage: TranslateStage | null };
+const newProgress = (): Progress => ({ applied: 0, unlinked: 0, failed: 0, packs: 0, firstAppliedAt: null, failedStage: null });
+
+function untilReleased(tabId: string, token: string) {
+  let stop = () => {};
+  const promise = new Promise<void>((resolve) => {
+    if (!holds(tabId, token)) return resolve();
+    stop = useTranslate.subscribe(() => {
+      if (!holds(tabId, token)) resolve();
+    });
+  });
+  return { promise, stop: () => stop() };
+}
+
+async function drain(tabId: string, token: string, onProgress?: (done: number, total: number) => void, progress: Progress = newProgress()): Promise<boolean> {
+  const current = stateOf(tabId);
+  if (current.status === "idle" || current.token !== token) return false;
+  const { source, target } = current;
+  const released = untilReleased(tabId, token);
+  const page = () => {
     const web = webviews.get(tabId);
-    if (current.status === "idle" || current.token !== token || !web) return false;
-    const { source, target } = current;
-    const batch = await web.evaluate<Batch>(translatorCall("next", token, BATCH, BATCH_CHARS));
-    if (!batch || batch.gone || !Array.isArray(batch.passages)) return false;
-    const passages = batch.passages
-      .slice(0, BATCH * 4)
-      .filter((p): p is Passage => Array.isArray(p) && Array.isArray(p[1]))
-      .map(([id, pieces]): Passage => [id, pieces.filter((x) => Array.isArray(x) && typeof x[1] === "string").slice(0, 40)]);
-    if (passages.length) {
-      let results: Translated[];
-      try {
-        results = await translatePassages(source, target, passages);
-      } catch (error) {
-        const untranslated: Translated[] = passages.flatMap(([, pieces]) => pieces.map(([id]): Translated => [id, null]));
-        await web.evaluate(translatorCall("apply", untranslated)).catch(() => {});
-        throw error;
-      }
-      if (!holds(tabId, token)) return false;
-      await web.evaluate(translatorCall("apply", results));
-    }
-    onProgress?.(batch.done, batch.total);
-    if (!batch.more) return true;
+    if (!web) throw new Error("the tab closed");
+    return web;
+  };
+  try {
+    return await drainPassages({
+      inFlight: IN_FLIGHT,
+      holds: () => holds(tabId, token) && !!webviews.get(tabId),
+      released: released.promise,
+      next: (maxChars) => page().evaluate<PageBatch>(translatorCall("next", token, PACK_PASSAGES, maxChars)),
+      translate: (pack) => {
+        progress.packs++;
+        return translatePack(translation!, source, target, pack, token, progress, () => holds(tabId, token));
+      },
+      apply: (results) => page().evaluate(translatorCall("apply", token, results)),
+      onStage: (stage) => atStage(tabId, stage),
+      onAbandoned: (passages) => void (progress.failed += passages),
+      onOutage: () => void (progress.failedStage ??= stages[tabId] ?? null),
+      onApplied: (passages, total) => {
+        progress.firstAppliedAt ??= Date.now();
+        progress.applied += passages;
+        onProgress?.(progress.applied, total);
+      },
+    });
+  } finally {
+    released.stop();
   }
 }
 
@@ -152,6 +224,7 @@ async function follow(tabId: string, token: string) {
     await new Promise((r) => setTimeout(r, FOLLOW_MS));
     const current = stateOf(tabId);
     if (current.status !== "translated" || current.token !== token) return;
+    atStage(tabId, "follow");
     try {
       if (await drain(tabId, token)) continue;
     } catch {}
@@ -169,7 +242,10 @@ function toast(tabId: string, title: string, message?: string, progress = false)
   else showToast(windowId, title, message, { icon: "translate" });
 }
 
-export async function translatePage(tabId: string, target = defaultTarget()) {
+export type TranslateOrigin = "button" | "button_menu" | "site_controls" | "page_menu";
+
+export async function translatePage(tabId: string, target = defaultTarget(), from: TranslateOrigin = "button") {
+  const consent = consentToken();
   const tab = useBrowser.getState().tabs[tabId];
   if (!translation || !tab || !webviews.get(tabId)) return;
   await revertPage(tabId, { quiet: true });
@@ -177,32 +253,63 @@ export async function translatePage(tabId: string, target = defaultTarget()) {
   if (!source) return toast(tabId, "Translation error (can't tell the page's language)");
   if (baseLanguage(source) === baseLanguage(target)) return toast(tabId, `Translation error (the page is already in ${languageName(target)})`);
   let shown = false;
+  let started = 0;
+  let token: string | null = null;
+  const progress = newProgress();
+  const report = (outcome: "done" | "stopped" | "failed") => reportFirstPass(outcome, started, progress, from, outcome === "failed" ? (progress.failedStage ?? stages[tabId] ?? null) : null, consent);
   try {
     const status = await translation.status(source, target);
     if (status === "unsupported") return toast(tabId, `Translation error (${languageName(source)} to ${languageName(target)} isn't available)`);
     if (status === "supported") await translation.prepare(source, target);
-    const token = Math.random().toString(36).slice(2);
-    set(tabId, { status: "translating", source, target, token });
-    if (!(await webviews.get(tabId)?.evaluate<boolean>(translatorCall("start", token)))) throw new Error("the page isn't ready");
-    const started = Date.now();
-    const done = await drain(tabId, token, (n, total) => {
-      if (Date.now() - started < PROGRESS_AFTER_MS || total <= 0) return;
-      shown = true;
-      toast(tabId, `Translating to ${languageName(target)}…`, `${Math.min(99, Math.round((n / total) * 100))}%`, true);
-    });
+    const mine = (token = newToken());
+    await translation.open(mine);
+    set(tabId, { status: "translating", source, target, token: mine });
+    atStage(tabId, "start");
+    if (!(await webviews.get(tabId)?.evaluate<boolean>(translatorCall("start", mine)))) throw new Error("the page isn't ready");
+    started = Date.now();
+    const done = await drain(
+      tabId,
+      mine,
+      (n, total) => {
+        if (Date.now() - started < PROGRESS_AFTER_MS || total <= 0) return;
+        shown = true;
+        toast(tabId, `Translating to ${languageName(target)}…`, `${Math.min(99, Math.round((n / total) * 100))}%`, true);
+      },
+      progress,
+    );
     if (!done) {
-      if (holds(tabId, token)) toIdle(tabId);
-      if (shown) hideKeyedToast(tab.windowId, PROGRESS_TOAST);
-      return;
+      if (holds(tabId, mine)) toIdle(tabId);
+      if (shown && stateOf(tabId).status === "idle") hideKeyedToast(tab.windowId, PROGRESS_TOAST);
+      return void report("stopped");
     }
-    if (holds(tabId, token)) set(tabId, { status: "translated", source, target, token });
+    report("done");
+    if (tabEngine(useBrowser.getState(), tabId) === "webkit") noteWebKitCount("translation", consent);
+    if (holds(tabId, mine)) set(tabId, { status: "translated", source, target, token: mine });
     toast(tabId, `Translated to ${languageName(target)}`);
-    void follow(tabId, token);
+    void follow(tabId, mine);
   } catch (error) {
-    await revertPage(tabId, { quiet: true });
+    if (started) report("failed");
+    const replaced = token !== null && !holds(tabId, token);
+    if (shown && (!replaced || stateOf(tabId).status === "idle")) hideKeyedToast(tab.windowId, PROGRESS_TOAST);
+    if (replaced) return;
+    if (token !== null) await revertPage(tabId, { quiet: true });
     const reason = errorText(error);
     toast(tabId, `Translation error (${reason.replace(/[.\s]+$/, "")})`);
   }
+}
+
+function reportFirstPass(outcome: "done" | "stopped" | "failed", started: number, progress: Progress, from: TranslateOrigin, failedStage: TranslateStage | null, consent: ConsentToken | null) {
+  capture("translate_finished", {
+    outcome,
+    first_pass_ms: Date.now() - started,
+    first_text_ms: progress.firstAppliedAt === null ? null : progress.firstAppliedAt - started,
+    passages: progress.applied,
+    unlinked_passages: progress.unlinked,
+    failed_passages: progress.failed,
+    packs: progress.packs,
+    failed_stage: failedStage,
+    from,
+  }, consent);
 }
 
 export async function revertPage(tabId: string, { quiet = false } = {}) {
@@ -212,8 +319,8 @@ export async function revertPage(tabId: string, { quiet = false } = {}) {
   if (!quiet && source && status !== "idle") toast(tabId, `Translated back to ${languageName(source)}`);
 }
 
-export function toggleTranslation(tabId: string) {
-  if (stateOf(tabId).status === "idle") void translatePage(tabId);
+export function toggleTranslation(tabId: string, from: TranslateOrigin = "button") {
+  if (stateOf(tabId).status === "idle") void translatePage(tabId, defaultTarget(), from);
   else void revertPage(tabId);
 }
 
@@ -228,14 +335,64 @@ export async function otherLanguages(): Promise<{ id: string; name: string }[]> 
   return [...best.values()].map((id) => ({ id, name: languageName(id) })).sort((a, b) => a.name.localeCompare(b.name));
 }
 
+function watchTabDocument(tabId: string) {
+  const current = stateOf(tabId);
+  if (current.status === "idle") return stopDocumentWatch(tabId);
+  const { token } = current;
+  void watchDocument(
+    tabId,
+    {
+      holds: () => holds(tabId, token),
+      loading: () => liveOf(tabId).isLoading,
+      sameDocument: () => webviews.get(tabId)?.evaluate<boolean>(translatorCall("holds", token)) ?? Promise.resolve(undefined),
+      release: () => toIdle(tabId),
+      wait: (ms) => new Promise((r) => setTimeout(r, ms)),
+    },
+    DOCUMENT_POLL_MS,
+  ).catch(() => {});
+}
+
+export function releaseTranslation(tabId: string) {
+  stopDocumentWatch(tabId);
+  if (stateOf(tabId).status !== "idle") toIdle(tabId);
+}
+
+let tokens = 0;
+const newToken = () => `${Date.now().toString(36)}-${++tokens}`;
+
+const tokenOf = (state: TranslateState | undefined) => (state && state.status !== "idle" ? state.token : null);
+
+export function cancelEndedTranslations(cancel: (token: string) => void) {
+  return useTranslate.subscribe((s, prev) => {
+    for (const id in prev) {
+      const ended = tokenOf(prev[id]);
+      if (ended && tokenOf(s[id]) !== ended) cancel(ended);
+    }
+  });
+}
+
 export function startTranslate() {
   if (!translation) return () => {};
-  return useBrowser.subscribe((s, prev) => {
-    for (const id of changedIds(s.live, prev.live)) {
-      if (s.live[id] && prev.live[id]?.isLoading && !s.live[id].isLoading) void detect(id).catch(() => {});
-    }
+  const model = translation;
+  const stopCancelling = cancelEndedTranslations((token) => void model.cancel(token).catch(() => {}));
+  const stopLoadWatch = onLiveChange((id, live, prev) => {
+    if (live.isLoading === prev.isLoading || !useBrowser.getState().tabs[id]) return;
+    if (live.isLoading) return watchTabDocument(id);
+    stopDocumentWatch(id);
+    void detect(id).catch(() => {});
+  });
+  const stopWatching = useBrowser.subscribeTo(["tabs"], (s, prev) => {
     if (s.tabs === prev.tabs) return;
     const gone = Object.keys(useTranslate.getState()).filter((id) => !s.tabs[id]);
+    for (const id of gone) {
+      delete stages[id];
+      stopDocumentWatch(id);
+    }
     if (gone.length) useTranslate.setState(Object.fromEntries(gone.map((id) => [id, undefined])));
   });
+  return () => {
+    stopCancelling();
+    stopLoadWatch();
+    stopWatching();
+  };
 }

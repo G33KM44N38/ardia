@@ -1,23 +1,27 @@
+import { withEntry } from "../browser/changes";
 import type { BrowserState } from "../browser/store";
 import { rejoinGroups } from "../groups/groups";
-import { findLast, IDLE_LIVE, inPinnedContainer, isIncognitoProfile, makeTab, newId, pinKeyOf, resolveWindowId } from "../browser/model";
+import { withShownTab } from "../groups/shownTabs";
+import { findLast, inPinnedContainer, isIncognitoProfile, makeTab, newId, pinKeyOf, resolveWindowId } from "../browser/model";
 import { restoreId } from "../tabs/adoptIds";
 import { adoptedPage, hasPage } from "../tabs/pageSession";
 import { adoptParkedPins } from "../pins/parkedPins";
+import { restoreIndex } from "../pins/closedTabs";
 import { holderOf, swapPinPage } from "../pins/pinShare";
 import { isOpenRegularWindow, lastActiveProfile } from "./small";
 import { activated, apply, withNewTab } from "../tabs/tabs";
 import type { ClosedTab, ClosedWindow, SplitView, TabGroup } from "../browser/types";
-import { mapSlotIds, slotTabIds } from "../splits/splits";
+import { mapSlotIds, normalized, slotTabIds } from "../splits/splits";
 import { emptyWindow, smallWindow, withWindow } from "./newWindow";
 import { orderSections } from "../groups/groups";
+import { clearableRecentlyClosed, newestClosed } from "./recentlyClosedList";
 
 function restoreGroup(groups: Record<string, TabGroup>, g: Omit<TabGroup, "tabIds">, tabIds: string[]): [Record<string, TabGroup>, string] {
   const id = groups[g.id] ? newId("g") : g.id;
   return [{ ...groups, [id]: { ...g, id, tabIds } }, id];
 }
 
-export function shownProfile(s: BrowserState, windowId: string | undefined, profileId: string | undefined): boolean {
+function shownProfile(s: BrowserState, windowId: string | undefined, profileId: string | undefined): boolean {
   return !windowId || profileId === s.windows[windowId]!.profileId;
 }
 
@@ -39,6 +43,33 @@ export function lastClosedEntry(s: BrowserState, windowId: string | null | undef
   );
 }
 
+export function withoutRecentlyClosed(s: BrowserState, windowId: string | null | undefined): { cleared: number; next: Pick<BrowserState, "closedTabs" | "closedWindows" | "closedGroups"> } | undefined {
+  const list = clearableRecentlyClosed(s, windowId);
+  if (!list) return undefined;
+  const reopensNext = lastWindowToRestore(s);
+  const shown = newestClosed(list);
+  const gone = new Set<string>([...list.tabs, ...list.windows.filter((c) => c !== reopensNext || shown.includes(c)), ...list.groups].map((c) => c.id));
+  const next = {
+    closedTabs: s.closedTabs.filter((c) => !gone.has(c.id)),
+    closedWindows: s.closedWindows.filter((c) => !gone.has(c.id)),
+    closedGroups: s.closedGroups.filter((c) => !gone.has(c.id)),
+  };
+  return gone.size ? { cleared: gone.size, next } : undefined;
+}
+
+const hasProfileIndex = (entry: ClosedTab): entry is ClosedTab & { profileIndex: number } =>
+  typeof entry.profileIndex === "number" && Number.isFinite(entry.profileIndex);
+
+const closedBefore = (closed: ClosedTab[], entry: ClosedTab) =>
+  entry.closeBatch
+    ? closed.filter((c) =>
+        c.closeBatch === entry.closeBatch &&
+        (hasProfileIndex(entry)
+          ? c.tab.profileId === entry.tab.profileId && (hasProfileIndex(c) ? c.profileIndex : c.index) < entry.profileIndex
+          : c.index < entry.index),
+      ).length
+    : 0;
+
 function canRestoreTabInto(s: BrowserState, c: ClosedTab, windowId: string | undefined): boolean {
   const w = windowId ? s.windows[windowId] : undefined;
   if (isIncognitoProfile(c.tab.profileId)) return c.windowId === windowId;
@@ -47,16 +78,18 @@ function canRestoreTabInto(s: BrowserState, c: ClosedTab, windowId: string | und
 
 export function restoreTab(s: BrowserState, entry: ClosedTab, requested?: string | null): BrowserState {
   const owner = entry.tab.profileId;
-  if (entry.pinnedTile && entry.tabId && !s.tabs[entry.tabId] && s.parkedPins[owner]?.tabs.some((p) => p.id === entry.tabId)) {
+  const key = entry.pinKey ?? entry.tabId;
+  if (entry.pinnedTile && key && entry.tabId && !s.tabs[entry.tabId] && s.parkedPins[owner]?.tabs.some((p) => p.id === key)) {
     const target = resolveWindowId(s, requested);
     let windowId = target && s.windows[target]!.kind !== "private" && s.windows[target]!.profileId === owner ? target : undefined;
     let next = s;
     if (!windowId) {
       windowId = newId("w");
-      next = withWindow(next, emptyWindow(windowId, owner, "main"));
+      next = withWindow(next, emptyWindow(windowId, owner, "main", null));
     }
     next = adoptParkedPins(next, windowId, owner);
-    if (next.tabs[entry.tabId]) return restoreTab(next, entry, windowId);
+    const adopted = next.windows[windowId]!.tabIds.find((id) => next.tabs[id]?.profileId === owner && next.tabs[id]!.pin && pinKeyOf(next.tabs[id]!) === key);
+    if (adopted) return restoreTab(next, { ...entry, tabId: adopted, restoreFrom: entry.restoreFrom ?? entry.tabId, pinKey: undefined }, windowId);
   }
   const closedTabs = s.closedTabs.filter((c) => c.id !== entry.id);
   if (entry.small && !isIncognitoProfile(entry.tab.profileId)) {
@@ -76,7 +109,7 @@ export function restoreTab(s: BrowserState, entry: ClosedTab, requested?: string
   if (tile) {
     const unloaded = !hasPage(tile);
     const tabs = unloaded
-      ? { ...s.tabs, [tile.id]: { ...tile, url: entry.tab.url, title: entry.tab.title, favicon: entry.tab.favicon, muted: entry.tab.muted, page: adoptedPage(restoreId(entry.restoreFrom ?? tile.id)) } }
+      ? withEntry(s.tabs, tile.id, { ...tile, url: entry.tab.url, title: entry.tab.title, favicon: entry.tab.favicon, muted: entry.tab.muted, page: adoptedPage(restoreId(entry.restoreFrom ?? tile.id)) })
       : s.tabs;
     const next: BrowserState = { ...s, closedTabs, tabs };
     return apply(next, activated(next, tile.id));
@@ -87,7 +120,7 @@ export function restoreTab(s: BrowserState, entry: ClosedTab, requested?: string
   if (!windowId || !canRestoreTabInto(s, entry, windowId)) {
     if (isIncognitoProfile(entry.tab.profileId)) return next;
     windowId = newId("w");
-    next = withWindow(next, emptyWindow(windowId, s.profiles[entry.tab.profileId] ? entry.tab.profileId : s.settings.defaultProfileId, "main"));
+    next = withWindow(next, emptyWindow(windowId, s.profiles[entry.tab.profileId] ? entry.tab.profileId : s.settings.defaultProfileId, "main", null));
   }
   const w = next.windows[windowId]!;
   const profileId = isIncognitoProfile(entry.tab.profileId) || s.profiles[entry.tab.profileId] ? entry.tab.profileId : w.profileId;
@@ -95,11 +128,11 @@ export function restoreTab(s: BrowserState, entry: ClosedTab, requested?: string
     url: entry.tab.url || undefined,
     profileId,
     snapshot: entry.tab,
-    index: w.id === entry.windowId ? entry.index : undefined,
+    index: profileId === entry.tab.profileId ? restoreIndex(next, windowId, profileId, entry, closedBefore(closedTabs, entry)) : undefined,
     adoptId: entry.tabId && entry.tab.url ? restoreId(entry.restoreFrom ?? entry.tabId) : undefined,
   });
   next = withTab;
-  if (entry.group) next = { ...next, groups: rejoinGroups(next.groups, [entry.group, ...(entry.parents ?? [])], [tabId], windowId, profileId) };
+  if (entry.group) next = { ...next, groups: withShownTab(rejoinGroups(next.groups, [entry.group, ...(entry.parents ?? [])], [tabId], windowId, profileId), tabId) };
   return next;
 }
 
@@ -107,16 +140,16 @@ export function restoreWindow(s: BrowserState, entry: ClosedWindow): BrowserStat
   const id = newId("w");
   const profileOk = (p: string) => (s.profiles[p] ? p : s.settings.defaultProfileId);
   const w = emptyWindow(id, profileOk(entry.window.profileId), "main", entry.window.frame);
-  w.sidebarOpen = entry.window.sidebarOpen;
+  if (entry.window.restoredFrame) w.restoredFrame = entry.window.restoredFrame;
+  if (entry.window.maximized) w.maximized = true;
   if (entry.window.tabLayout) w.tabLayout = entry.window.tabLayout;
+  if (entry.window.autoHideTabs !== undefined) w.autoHideTabs = entry.window.autoHideTabs;
   const tabs = { ...s.tabs };
-  const live = { ...s.live };
   const ids: string[] = [];
   for (const { active, tabId, ...snap } of entry.tabs) {
     const t = makeTab(id, profileOk(snap.profileId), "", { ...snap, profileId: profileOk(snap.profileId) });
     if (tabId && snap.url) t.page = { kind: "idle", wake: restoreId(tabId) };
     tabs[t.id] = t;
-    live[t.id] = IDLE_LIVE;
     ids.push(t.id);
     if (active || !w.activeTabIds[t.profileId]) w.activeTabIds[t.profileId] = t.id;
   }
@@ -136,7 +169,7 @@ export function restoreWindow(s: BrowserState, entry: ClosedWindow): BrowserStat
     if (groupId && parent) groups = { ...groups, [groupId]: { ...groups[groupId]!, parentId: parent } };
   }
   const splits = restoredSplits(s.splits, entry, ids, id);
-  let next = withWindow({ ...s, tabs, live, groups, splits, closedWindows: s.closedWindows.filter((c) => c.id !== entry.id) }, w);
+  let next = withWindow({ ...s, tabs, groups, splits, closedWindows: s.closedWindows.filter((c) => c.id !== entry.id) }, w);
   next = adoptParkedPins(next, id, w.profileId);
   const pin = entry.activePin ? next.windows[id]!.tabIds.find((t) => inPinnedContainer(next, t) && pinKeyOf(next.tabs[t]!) === entry.activePin) : undefined;
   let shown = pin ?? w.activeTabIds[w.profileId] ?? next.windows[id]!.tabIds[0];
@@ -153,7 +186,7 @@ function restoredSplits(splits: Record<string, SplitView>, entry: ClosedWindow, 
     if (panes.length < 2 || panes.some((p) => !p || taken.has(p))) continue;
     panes.forEach((p) => taken.add(p));
     const splitId = newId("split");
-    next = { ...next, [splitId]: { id: splitId, windowId, orientation: v.orientation, slots } };
+    next = { ...next, [splitId]: normalized({ id: splitId, windowId, orientation: v.orientation, slots }) };
   }
   return next;
 }

@@ -1,23 +1,67 @@
+import { ardiaError } from "@ardia/core";
 import { addHistoryVisits, onHistoryChanged, queryHistory, watchHistory, type EngineHistoryEntry, type HistoryChange } from "../../platform/history";
 import { readDocument } from "../../platform/documents";
 import { useBrowser, type BrowserState } from "../browser/store";
 import { afterFirstWindow } from "../../lib/afterFirstWindow";
 import { MAX_HISTORY, MAX_VISIT_TIMES } from "./history";
+import { applyHistoryChanges, historyBatchUsesIndex, historyListIndexed, indexHistoryList, isListChange, type HistoryGap, type ListChange, type NoteGap } from "./historyChanges";
 import { engineProfile, isIncognitoProfile } from "../browser/model";
 import type { HistoryEntry } from "../browser/types";
 import { isWebPageUrl } from "../../lib/url";
 import { engineProfiles } from "../profiles/engineProfiles";
-import { onProfilesOpened, openedEngineProfiles } from "../profiles/profileLoading";
+import { onProfilesOpened, onProfilesUnloaded, openedEngineProfiles } from "../profiles/profileLoading";
 import { migrateLegacyFile } from "../app/legacyFiles";
+import { during } from "../app/jobActivity";
+import { isQuitting, onQuittingChanged } from "../app/quit";
+import { consentToken } from "../telemetry/client";
+import { warnFor } from "../telemetry/logs";
 
 const LEGACY_FILE = "history.json";
+export const INDEX_DEADLINE_MS = 2000;
 const LEGACY_TOLERANCE_MS = 60_000;
-const CHROME_KEEPS_MS = 90 * 86_400_000;
 const CHUNK = 500;
 const LEGACY_KEPT_MS = 15_000;
+export const GAP_REPORT_MS = 30_000;
+const MAX_GAP_REPORTS = 10;
 
 const store = () => useBrowser.getState();
+const profileLabel = (engine: string) => (engine ? "another profile" : "the default profile");
 
+
+const gaps = new Map<string, Map<HistoryGap, number>>();
+let gapTimer: ReturnType<typeof setTimeout> | null = null;
+let gapReports = 0;
+
+function noteGap(engine: string, gap: HistoryGap, count = 1) {
+  let counts = gaps.get(engine);
+  if (!counts) gaps.set(engine, (counts = new Map()));
+  counts.set(gap, (counts.get(gap) ?? 0) + count);
+  if (gap !== "visit-untitled" && !gapTimer && gapReports < MAX_GAP_REPORTS) gapTimer = setTimeout(reportGaps, GAP_REPORT_MS);
+}
+
+const gapNoter =
+  (engine: string): NoteGap =>
+  (gap, count) =>
+    noteGap(engine, gap, count);
+
+function reportGaps() {
+  gapTimer = null;
+  for (const [engine, counts] of gaps) {
+    if ([...counts.keys()].every((gap) => gap === "visit-untitled")) continue;
+    if (gapReports >= MAX_GAP_REPORTS) break;
+    gapReports++;
+    const summary = [...counts].map(([gap, count]) => `${gap}=${count}`).join(" ");
+    console.warn(`[history] changes the list missed for ${profileLabel(engine)}: ${summary}`);
+  }
+  gaps.clear();
+}
+
+function forgetGaps() {
+  if (gapTimer) clearTimeout(gapTimer);
+  gapTimer = null;
+  gaps.clear();
+  gapReports = 0;
+}
 
 const toEntry = (e: EngineHistoryEntry): HistoryEntry => ({
   url: e.url,
@@ -29,6 +73,8 @@ const toEntry = (e: EngineHistoryEntry): HistoryEntry => ({
 });
 
 const viewOf = (engine: string): HistoryEntry[] => store().history[engine]?.list ?? [];
+
+const inApp = (engine: string) => engineProfiles(store()).includes(engine);
 
 let legacyMoved = false;
 
@@ -45,80 +91,86 @@ function setView(engine: string, list: HistoryEntry[], floor?: number) {
 
 const byLastVisit = (a: HistoryEntry, b: HistoryEntry) => b.lastVisit - a.lastVisit;
 
-export function applyHistoryChange(list: HistoryEntry[], change: Exclude<HistoryChange, { kind: "deleted"; all: true }>): HistoryEntry[] {
-  switch (change.kind) {
-    case "visit": {
-      if (!isWebPageUrl(change.url)) return list;
-      const oldAt = list.findIndex((h) => h.url === change.url);
-      const old = oldAt < 0 ? undefined : list[oldAt];
-      if (old?.visitTimes?.includes(change.at)) return list;
-      const times = [...(old?.visitTimes ?? []), change.at].sort((a, b) => a - b).slice(-MAX_VISIT_TIMES);
-      const entry: HistoryEntry = {
-        url: change.url,
-        title: change.title || old?.title || "",
-        favicon: null,
-        visits: Math.max(change.visits, 1),
-        lastVisit: times[times.length - 1]!,
-        visitTimes: times,
-      };
-      const next = list.slice();
-      if (old) next.splice(oldAt, 1);
-      const at = next.findIndex((h) => h.lastVisit <= entry.lastVisit);
-      if (at < 0) next.push(entry);
-      else next.splice(at, 0, entry);
-      if (next.length > MAX_HISTORY) next.length = MAX_HISTORY;
-      return next;
-    }
-    case "modified": {
-      let next: HistoryEntry[] | null = null;
-      for (const row of new Map(change.rows.map((r) => [r.url, r])).values()) {
-        const at = list.findIndex((h) => h.url === row.url);
-        const h = at < 0 ? undefined : list[at];
-        if (!h || ((row.title === h.title || !row.title) && row.visits === h.visits)) continue;
-        next ??= list.slice();
-        next[at] = { ...h, title: row.title || h.title, visits: row.visits };
-      }
-      return next ?? list;
-    }
-    case "deleted": {
-      const gone = new Set(change.urls);
-      const next = list.filter((h) => !gone.has(h.url));
-      return next.length === list.length ? list : next;
-    }
-  }
+const indexTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function forgetIndexTimer(engine: string) {
+  const timer = indexTimers.get(engine);
+  if (timer) clearTimeout(timer);
+  indexTimers.delete(engine);
 }
 
-type Load = { running: Promise<void>; again: boolean; queued: HistoryChange[] };
+export const historyIndexesPending = () => indexTimers.size;
+
+function forgetIndexTimers() {
+  for (const engine of [...indexTimers.keys()]) forgetIndexTimer(engine);
+}
+
+const indexable = (engine: string, list: readonly HistoryEntry[]) =>
+  !isQuitting() && list.length > 0 && loaded.has(engine) && inApp(engine) && !historyListIndexed(list);
+
+function indexByDeadline(engine: string) {
+  if (indexTimers.has(engine) || !indexable(engine, viewOf(engine))) return;
+  const timer = setTimeout(() => {
+    indexTimers.delete(engine);
+    const list = viewOf(engine);
+    if (indexable(engine, list)) indexHistoryList(list);
+  }, INDEX_DEADLINE_MS);
+  indexTimers.set(engine, timer);
+}
+
+function indexBeforeAnotherScan(engine: string) {
+  const list = viewOf(engine);
+  if (!indexTimers.has(engine) || !indexable(engine, list)) return;
+  forgetIndexTimer(engine);
+  indexHistoryList(list);
+}
+
+type Load = { running: Promise<void>; again: boolean; queued: HistoryChange[]; epoch: string };
 const loads = new Map<string, Load>();
+let syncSession = 0;
+const unloads = new Map<string, number>();
+const readEpoch = (engine: string) => `${syncSession}:${unloads.get(engine) ?? 0}`;
+
+function currentLoad(engine: string): Load | undefined {
+  const running = loads.get(engine);
+  return running && running.epoch === readEpoch(engine) ? running : undefined;
+}
 const loaded = new Set<string>();
 const migrating = new Set<string>();
 
 function load(engine: string): Promise<void> {
-  const running = loads.get(engine);
+  const running = currentLoad(engine);
   if (running) {
     running.again = true;
     return running.running;
   }
-  const state: Load = { running: Promise.resolve(), again: false, queued: [] };
+  const epoch = readEpoch(engine);
+  const state: Load = { running: Promise.resolve(), again: false, queued: [], epoch };
   loads.set(engine, state);
+  const consent = consentToken();
   state.running = (async () => {
     try {
       do {
         state.again = false;
         state.queued = [];
         await watchHistory(engine);
+        if (!inApp(engine) || readEpoch(engine) !== epoch) return;
         const read = await queryHistory(engine, MAX_HISTORY, MAX_VISIT_TIMES);
-        const floor = read.length >= MAX_HISTORY ? Math.min(...read.map((e) => e.visitTimes.at(-1) ?? 0)) : -Infinity;
+        if (readEpoch(engine) !== epoch) return;
+        const floor = read.length >= MAX_HISTORY ? read.reduce((oldest, e) => Math.min(oldest, e.visitTimes.at(-1) ?? 0), Infinity) : -Infinity;
         let list = read.filter((e) => isWebPageUrl(e.url)).map(toEntry).sort(byLastVisit);
-        for (const change of state.queued) if (!(change.kind === "deleted" && change.all)) list = applyHistoryChange(list, change);
+        const replayed = state.queued.filter(isListChange);
+        list = applyHistoryChanges(list, replayed, gapNoter(engine));
         if (state.queued.some((c) => c.kind === "deleted" && c.all)) state.again = true;
         setView(engine, list, floor);
-        loaded.add(engine);
-      } while (state.again);
+        if (inApp(engine)) loaded.add(engine);
+        if (replayed.length && historyBatchUsesIndex(replayed)) indexByDeadline(engine);
+      } while (state.again && inApp(engine) && readEpoch(engine) === epoch);
     } catch (error) {
-      console.warn(`[history] couldn't read ${engine || "the default profile"}'s history`, error);
+      const failure = ardiaError(error);
+      warnFor(consent, `[history] couldn't read ${profileLabel(engine)}'s history: ${failure.code} ${failure.message}`, error);
     } finally {
-      loads.delete(engine);
+      if (loads.get(engine) === state) loads.delete(engine);
     }
   })();
   return state.running;
@@ -134,36 +186,50 @@ function changed(change: HistoryChange) {
 function applyPending() {
   const changes = pending;
   pending = [];
-  const views = new Map<string, HistoryEntry[]>();
+  const batches = new Map<string, ListChange[]>();
   const show = () => {
-    for (const [engine, list] of views) setView(engine, list);
-    views.clear();
+    during("historyApply", () => {
+      for (const [engine, batch] of batches) {
+        const usesIndex = historyBatchUsesIndex(batch);
+        if (usesIndex) indexBeforeAnotherScan(engine);
+        setView(engine, applyHistoryChanges(viewOf(engine), batch, gapNoter(engine)));
+        if (usesIndex) indexByDeadline(engine);
+      }
+    });
+    batches.clear();
   };
   for (const change of changes) {
     const engine = change.profile;
-    if (migrating.has(engine)) continue;
-    const running = loads.get(engine);
+    if (migrating.has(engine)) {
+      noteGap(engine, `${change.kind}-moving`);
+      continue;
+    }
+    const running = currentLoad(engine);
     if (running) {
       running.queued.push(change);
       continue;
     }
-    if (!loaded.has(engine)) continue;
-    if (change.kind === "deleted" && change.all) {
+    if (!loaded.has(engine)) {
+      noteGap(engine, `${change.kind}-unloaded`);
+      continue;
+    }
+    if (!isListChange(change)) {
       show();
       void load(engine);
       continue;
     }
-    views.set(engine, applyHistoryChange(views.get(engine) ?? viewOf(engine), change));
+    const batch = batches.get(engine);
+    if (batch) batch.push(change);
+    else batches.set(engine, [change]);
   }
   show();
 }
 
 type LegacyFile = { history?: Record<string, HistoryEntry[]> };
 
-export const migrateHistoryFile = (now = Date.now(), { keepMs = LEGACY_KEPT_MS } = {}) =>
-  migrateLegacyFile<LegacyFile>(LEGACY_FILE, "history", (file) => moveHistory(file, now), keepMs);
+export const migrateHistoryFile = ({ keepMs = LEGACY_KEPT_MS } = {}) => migrateLegacyFile<LegacyFile>(LEGACY_FILE, "history", moveHistory, keepMs);
 
-async function moveHistory(file: LegacyFile, now: number) {
+async function moveHistory(file: LegacyFile) {
   const s = store();
   const perEngine = new Map<string, HistoryEntry[]>();
   for (const [profileId, list] of Object.entries(file.history ?? {})) {
@@ -179,7 +245,7 @@ async function moveHistory(file: LegacyFile, now: number) {
         .map((e) => ({
           url: e.url,
           title: e.title ?? "",
-          visitTimes: (e.visitTimes?.length ? e.visitTimes : [e.lastVisit]).filter((t) => typeof t === "number" && t > now - CHROME_KEEPS_MS),
+          visitTimes: (e.visitTimes?.length ? e.visitTimes : [e.lastVisit]).filter((t) => typeof t === "number" && t > 0),
         }))
         .filter((p) => p.visitTimes.length);
       for (let i = 0; i < pages.length; i += CHUNK) await addHistoryVisits(engine, pages.slice(i, i + CHUNK), LEGACY_TOLERANCE_MS);
@@ -192,7 +258,7 @@ async function moveHistory(file: LegacyFile, now: number) {
 export function startHistory() {
   const events = onHistoryChanged(changed);
   const loadAll = (s: Pick<BrowserState, "profiles">) => {
-    for (const engine of openedEngineProfiles(s)) if (!loaded.has(engine) && !loads.has(engine)) void load(engine);
+    for (const engine of openedEngineProfiles(s)) if (!loaded.has(engine) && !currentLoad(engine)) void load(engine);
   };
   let moving = readDocument(LEGACY_FILE) !== null;
   let stopped = false;
@@ -210,21 +276,40 @@ export function startHistory() {
   };
   if (moving) afterFirstWindow(migrate);
   else migrate();
-  const stop = useBrowser.subscribe((s, prev) => {
-    if (s.profiles !== prev.profiles && !moving) loadAll(s);
+  const stop = useBrowser.subscribeTo(["profiles"], (s, prev) => {
+    if (s.profiles === prev.profiles) return;
+    const inStore = engineProfiles(s);
+    for (const engine of loaded) if (!inStore.includes(engine)) loaded.delete(engine);
+    for (const engine of [...indexTimers.keys()]) if (!inStore.includes(engine)) forgetIndexTimer(engine);
+    if (!moving) loadAll(s);
   });
   const opened = onProfilesOpened(() => {
     if (!moving) loadAll(store());
   });
+  const unloaded = onProfilesUnloaded((engines) => {
+    for (const engine of engines) {
+      unloads.set(engine, (unloads.get(engine) ?? 0) + 1);
+      loaded.delete(engine);
+      forgetIndexTimer(engine);
+    }
+  });
+  const quitting = onQuittingChanged((on) => on && forgetIndexTimers());
   return () => {
     stopped = true;
+    syncSession++;
     events.remove();
     stop();
     opened();
+    unloaded();
+    quitting();
+    forgetIndexTimers();
     pending = [];
     loaded.clear();
+    forgetGaps();
     legacyMoved = false;
   };
 }
+
+export const reloadEngineHistory = (engine: string) => (loaded.has(engine) || currentLoad(engine) ? load(engine) : Promise.resolve());
 
 export const reloadHistory = () => Promise.all(openedEngineProfiles(store()).map(load));

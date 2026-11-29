@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 const { sessionWithTabPages, sessionWithTabPins } = await import("./savedShapes.ts");
-const { sessionWithLinkRouting, sessionWithSettingsMeta } = await import("../settings/settings.ts");
+const { sessionWithSettingsMeta } = await import("../settings/settings.ts");
+const { sessionFromArdiaFork } = await import("./savedSession.ts");
 const { sessionWithPinChoiceStamps } = await import("../pins/pinChoices.ts");
 const { Clock } = await import("@ardia/sync");
 
@@ -44,8 +45,13 @@ test("8 → 9 run twice turns each pending pin choice's time into an HLC that or
   assert.deepEqual(replays(sessionWithPinChoiceStamps, { tabs: [] }), { tabs: [] }, "a session without choices is left as it is");
 });
 
-test("10 → 11 run twice turns the old Little Ardia switch into a link routing and keeps it chosen", () => {
-  const once = replays(sessionWithLinkRouting, { settings: { openLinksInLittleArdia: false }, settingsMeta: { chosen: ["openLinksInLittleArdia"], inferred: [] } });
-  assert.equal(once.settings.linkRouting.defaultDestination.kind, "recent");
-  assert.deepEqual(once.settingsMeta, { chosen: ["linkRouting"], inferred: [] });
+test("an Ardia Fork session run twice gets the Little Ardia switch back from its routing's default and untouched unread counts dropped", () => {
+  const once = replays(sessionFromArdiaFork, { settings: { showUnreadCounts: true, linkRouting: { routes: [], defaultDestination: { kind: "recent" } } }, settingsMeta: { chosen: ["linkRouting"], inferred: [] } });
+  assert.equal(once.settings.openLinksInLittleArdia, false);
+  assert.equal("showUnreadCounts" in once.settings, false);
+  assert.deepEqual(once.settingsMeta, { chosen: ["linkRouting", "openLinksInLittleArdia"], inferred: [] });
+  const little = replays(sessionFromArdiaFork, { settings: { showUnreadCounts: true, linkRouting: { routes: [], defaultDestination: { kind: "little" } } }, settingsMeta: { chosen: ["showUnreadCounts"], inferred: [] } });
+  assert.deepEqual(little.settings, { showUnreadCounts: true, linkRouting: { routes: [], defaultDestination: { kind: "little" } } });
+  const upstream = { settings: { openLinksInLittleArdia: true, showUnreadCounts: true, linkRouting: { routes: [], defaultDestination: { kind: "recent" } } }, settingsMeta: { chosen: [], inferred: [] } };
+  assert.equal(sessionFromArdiaFork(upstream), upstream);
 });

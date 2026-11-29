@@ -2,10 +2,13 @@ import { systemInfo } from "../../platform/app";
 import { create } from "zustand";
 import { openUrls } from "../browser/actions";
 import { useBrowser } from "../browser/store";
-import { activeTabId, resolveWindowId, tabLayoutOf } from "../browser/model";
+import { activeTabId, resolveWindowId, tabLayoutOf, tabsShownIn } from "../browser/model";
 import { closeReleaseNotes } from "../releaseNotes/releaseNotes";
 import { splitOf } from "../splits/splits";
 import { useUrlAnchors } from "../windows/layout";
+import { keyText } from "../commands/keyText";
+import { shortcutHint } from "../commands/commandShortcuts";
+import { PLATFORM_FEATURES } from "../../lib/platformFeatures";
 
 export type TourAnchor = "commandBar" | "page" | "tabs" | "sidebarButton";
 
@@ -22,7 +25,7 @@ export function tourWindowFacts(windowId: string) {
   const w = s.windows[windowId];
   if (!w) return null;
   const tabId = activeTabId(s, windowId);
-  return { tabLayout: tabLayoutOf(s, windowId), sidebarOpen: w.sidebarOpen, tabId, inSplit: !!splitOf(s, tabId), url: useUrlAnchors.getState()[windowId] };
+  return { tabLayout: tabLayoutOf(s, windowId), sidebarOpen: tabsShownIn(s, windowId), tabId, inSplit: !!splitOf(s, tabId), url: useUrlAnchors.getState()[windowId] };
 }
 
 export type TourStop = {
@@ -35,11 +38,14 @@ export type TourStop = {
   pad?: number;
 };
 
+export const sidebarStopBody = (keys: string | undefined) =>
+  `${keys ? `${keys} hides the sidebar` : "Hide Tabs hides the sidebar"}. Move the pointer to the window's left edge to peek at your tabs while it's hidden.`;
+
 const TOUR_STOPS: TourStop[] = [
   {
     id: "commandBar",
     title: "Search or go anywhere",
-    body: "Type a question, an address or the name of an open tab. ⌘L brings the command bar up from any page, and ⌘T opens a new tab.",
+    body: `Type a question, an address or the name of an open tab. ${keyText("⌘L")} brings the command bar up from any page, and ${keyText("⌘T")} opens a new tab.`,
     anchor: "commandBar",
     placement: "below",
     radius: 20,
@@ -57,7 +63,7 @@ const TOUR_STOPS: TourStop[] = [
   {
     id: "sidebar",
     title: "Room to focus",
-    body: "⌘S hides the sidebar. Move the pointer to the window's left edge to peek at your tabs while it's hidden.",
+    body: sidebarStopBody(undefined),
     anchor: "sidebarButton",
     placement: "below",
     radius: 9,
@@ -66,7 +72,7 @@ const TOUR_STOPS: TourStop[] = [
   {
     id: "split",
     title: "Two pages, side by side",
-    body: "Drag a tab onto the page to split the window, or press ⌃⇧=. ⌃⇧] and ⌃⇧[ move between the panes.",
+    body: `Drag a tab onto the page to split the window, or press ${keyText("⌃⇧=")}. ${keyText("⌃⇧]")} and ${keyText("⌃⇧[")} move between the panes.`,
     anchor: "page",
     placement: "inside",
     radius: 10,
@@ -75,7 +81,9 @@ const TOUR_STOPS: TourStop[] = [
   {
     id: "done",
     title: "You're all set",
-    body: "Everything else is in the menu bar and in Settings (⌘,). You can take this tour again from the Help menu.",
+    body: PLATFORM_FEATURES.menuBar
+      ? "Everything else is in the menu bar and in Settings (⌘,). You can take this tour again from the Help menu."
+      : `Everything else is in Settings (${keyText("⌘,")}).`,
   },
 ];
 
@@ -94,9 +102,10 @@ export async function startToolTour(windowId?: string | null) {
   const session = useTour.getState().session + 1;
   useTour.setState({ windowId: null, stops: [], index: 0, session });
   closeReleaseNotes();
-  const found = await Promise.all(TOUR_STOPS.map((stop) => (stop.anchor ? locateAnchor(id, stop.anchor) : Promise.resolve(true))));
+  const stops = TOUR_STOPS.map((stop) => (stop.id === "sidebar" ? { ...stop, body: sidebarStopBody(shortcutHint("toggleSidebar")) } : stop));
+  const found = await Promise.all(stops.map((stop) => (stop.anchor ? locateAnchor(id, stop.anchor) : Promise.resolve(true))));
   if (useTour.getState().session !== session) return;
-  useTour.setState({ windowId: id, stops: TOUR_STOPS.filter((_, i) => !!found[i]) });
+  useTour.setState({ windowId: id, stops: stops.filter((_, i) => !!found[i]) });
 }
 
 export function endToolTour() {

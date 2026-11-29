@@ -224,6 +224,17 @@ let secondConnection = secondEvent["connection"] as! Int
 let approvedRevision = secondEvent["authorization"] as! String
 let nativeSession: [String: Any]? = socketCall { server.agentAccess(secondConnection, generation: socketGeneration, revision: approvedRevision, profile: "default", nativeProfile: "", operation: "list_tabs", done: $0) }
 expect(nativeSession?["approved"] as? Bool == true, "Second socket restores native grant")
+let screenshotSized = String(repeating: "A", count: 3 * 1_048_576)
+server.reply(secondConnection, "{\"id\":4,\"result\":{\"data\":\"\(screenshotSized)\",\"mimeType\":\"image/png\"}}", ticket: 0)
+var largeReply = Data()
+var chunk = [UInt8](repeating: 0, count: 65536)
+while largeReply.last != 10 && largeReply.count <= ControlSocket.maxAgentReply {
+  let count = Darwin.read(second, &chunk, chunk.count)
+  precondition(count > 0, "Large agent reply before deadline")
+  largeReply.append(contentsOf: chunk[0..<count])
+}
+let largeBody = try? JSONSerialization.jsonObject(with: largeReply.dropLast()) as? [String: Any]
+expect((largeBody?["result"] as? [String: Any])?["data"] as? String == screenshotSized, "Agent socket carries a screenshot-sized reply over 1 MiB")
 let revoked: Bool = socketCall { server.revokeAgent(firstConnection, identity: wireProof["identity"] as! String, done: $0) }
 expect(revoked, "Socket identity-wide revoke persists")
 var ended: UInt8 = 0

@@ -29,6 +29,7 @@
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/drop_data.h"
+#include "third_party/blink/public/mojom/context_menu/context_menu.mojom.h"
 #include "ardia/core/ac_browser.h"
 #include "ardia/core/ac_context_menu_share.h"
 #include "ardia/core/ac_extension_drop.h"
@@ -112,6 +113,13 @@ bool FindPicked(ui::MenuModel* model,
   return false;
 }
 
+void RemoveOpenLinkInProfile(RenderViewContextMenuBase& menu) {
+  menu.RemoveMenuItem(IDC_CONTENT_CONTEXT_OPENLINKINPROFILE);
+  for (int i = 0; i < kOpenLinkInProfileItems; ++i) {
+    menu.RemoveMenuItem(IDC_OPEN_LINK_IN_PROFILE_FIRST + i);
+  }
+}
+
 class ACContextMenu : public RenderViewContextMenuMacCocoa {
  public:
   using RenderViewContextMenuMacCocoa::RenderViewContextMenuMacCocoa;
@@ -123,14 +131,7 @@ class ACContextMenu : public RenderViewContextMenuMacCocoa {
   }
 
   void ArrangeLikeDia() {
-    for (size_t i = menu_model_.GetItemCount(); i-- > 0;) {
-      const int command = menu_model_.GetCommandIdAt(i);
-      if (command == IDC_CONTENT_CONTEXT_OPENLINKINPROFILE ||
-          (command >= IDC_OPEN_LINK_IN_PROFILE_FIRST &&
-           command < IDC_OPEN_LINK_IN_PROFILE_FIRST + kOpenLinkInProfileItems)) {
-        menu_model_.RemoveItemAt(i);
-      }
-    }
+    RemoveOpenLinkInProfile(*this);
     const std::optional<size_t> save =
         menu_model_.GetIndexOfCommandId(IDC_CONTENT_CONTEXT_SAVELINKAS);
     const std::optional<size_t> copy =
@@ -224,6 +225,42 @@ class ACContextMenu : public RenderViewContextMenuMacCocoa {
     }
   }
 
+  void AddPageItems() {
+    const content::ContextMenuParams& page = params();
+    ArdiaCoreTab* tab = TabOf(source_web_contents_);
+    id<ArdiaCoreTabDelegate> delegate = tab.delegate;
+    if (!page.selection_text.empty() || page.is_editable || !page.link_url.is_empty() ||
+        page.media_type != blink::mojom::ContextMenuDataMediaType::kNone ||
+        ![delegate respondsToSelector:@selector(tab:contextMenuItemsForPage:)]) {
+      return;
+    }
+    NSArray<NSDictionary*>* items =
+        [delegate tab:tab contextMenuItemsForPage:base::SysUTF8ToNSString(page.page_url.spec())];
+    std::optional<size_t> before = menu_model_.GetIndexOfCommandId(IDC_VIEW_SOURCE);
+    if (!before) {
+      before = menu_model_.GetIndexOfCommandId(IDC_CONTENT_CONTEXT_INSPECTELEMENT);
+    }
+    size_t at = before.value_or(menu_model_.GetItemCount());
+    while (before && at > 0 && menu_model_.GetTypeAt(at - 1) == ui::MenuModel::TYPE_SEPARATOR) {
+      --at;
+    }
+    bool added = false;
+    for (NSDictionary* item in items) {
+      NSString* item_id = [item[@"id"] isKindOfClass:NSString.class] ? item[@"id"] : nil;
+      NSString* title = [item[@"title"] isKindOfClass:NSString.class] ? item[@"title"] : nil;
+      const int command = kHostFirst + static_cast<int>(host_items_.size());
+      if (!item_id.length || !title.length || command > kHostLast) {
+        continue;
+      }
+      if (!added && at > 0) {
+        menu_model_.InsertSeparatorAt(at++, ui::NORMAL_SEPARATOR);
+      }
+      host_items_.push_back(base::SysNSStringToUTF8(item_id));
+      menu_model_.InsertItemAt(at++, command, base::SysNSStringToUTF16(title));
+      added = true;
+    }
+  }
+
   void AddShareItems() {
     ArdiaCoreTab* tab = TabOf(source_web_contents_);
     if (![tab.delegate respondsToSelector:@selector(tab:shareFromContextMenu:)]) {
@@ -261,7 +298,7 @@ class ACContextMenu : public RenderViewContextMenuMacCocoa {
   void ExecuteCommand(int command_id, int event_flags) override {
     if (command_id == IDC_CONTENT_CONTEXT_OPENLINKSPLITVIEW && TabOf(source_web_contents_)) {
       OpenURLWithExtraHeaders(params_.link_url, params_.frame_url, params_.frame_origin,
-                              WindowOpenDisposition::NEW_SPLIT_VIEW, ui::PAGE_TRANSITION_LINK,
+                              WindowOpenDisposition::kNewSplitView, ui::PAGE_TRANSITION_LINK,
                               std::string(), true, base::DoNothing());
       return;
     }
@@ -366,8 +403,10 @@ class ACViewDelegate : public ChromeWebContentsViewDelegateViewsMac {
       const content::ContextMenuParams& params) override {
     content::RenderWidgetHostView* view = contents_->GetRenderWidgetHostView();
     if (!TabOf(contents_) || !view) {
-      return ChromeWebContentsViewDelegateViewsMac::BuildMenu(render_frame_host,
-                                                              params);
+      std::unique_ptr<RenderViewContextMenuBase> stock =
+          ChromeWebContentsViewDelegateViewsMac::BuildMenu(render_frame_host, params);
+      RemoveOpenLinkInProfile(*stock);
+      return stock;
     }
     auto menu = std::make_unique<ACContextMenu>(
         render_frame_host, params, paste_enabled_, paste_and_match_style_enabled_,
@@ -376,6 +415,7 @@ class ACViewDelegate : public ChromeWebContentsViewDelegateViewsMac {
     menu->ArrangeLikeDia();
     menu->RemoveViewlessItems();
     menu->AddHostItems();
+    menu->AddPageItems();
     menu->AddShareItems();
     return menu;
   }

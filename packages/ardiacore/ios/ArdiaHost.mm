@@ -1,7 +1,9 @@
 #import "ArdiaHostInternal.h"
+#import "ArdiaLaunchConfig.h"
 #import "ArdiaEarlyWindow.h"
 #import "ArdiaServices.h"
 #import "ArdiaNavigationDownloads.h"
+#import "ArdiaPiPGestureLog.h"
 #import "ArdiaStartup.h"
 #import "ArdiaTabParking.h"
 #import "ArdiaWebViewInternal.h"
@@ -154,8 +156,45 @@ static void (^gQuitCancelledHandler)(void);
   if (p) [engine releaseProfile:p];
 }
 
++ (NSDictionary<NSString *, id> *)unloadIdleProfile:(NSString *)profile {
+  profile = profile ?: @"";
+  ArdiaCoreEngine *engine = ArdiaCoreEngine.sharedEngine;
+  ArdiaCoreProfile *p = ardia_host::LoadedProfile(profile);
+  NSDictionary * (^busy)(NSString *) = ^(NSString *heldBy) {
+    return @{@"status" : @"busy", @"tabs" : @[], @"heldBy" : heldBy};
+  };
+  if (!p) return ProfileWaiters()[profile] ? busy(@"profile") : @{@"status" : @"released", @"tabs" : @[]};
+  if (!engine || p.offTheRecord || ardia_host::IsPrivateSessionId(profile) || ardia_host::IsDeletedProfile(profile)) return busy(@"profile");
+  NSMutableArray<ArdiaWebView *> *views = [NSMutableArray array];
+  NSMutableArray<ArdiaCoreTab *> *hosted = [NSMutableArray array];
+  for (ArdiaWindowController *controller in ArdiaWindowController.all) {
+    for (ArdiaCoreTab *tab in [controller.coreWindow tabsForProfile:p]) {
+      ArdiaWebView *view = [ArdiaTabRegistry viewForTab:tab];
+      if (!view) return busy(@"tab");
+      if (NSString *heldBy = view.keptFromUnloadingBy) return busy(heldBy);
+      [views addObject:view];
+      [hosted addObject:tab];
+    }
+  }
+  if (NSString *heldBy = [engine sleepIdleProfile:p hostedTabs:hosted]) return busy(heldBy);
+  NSMutableArray<NSString *> *tabs = [NSMutableArray array];
+  for (ArdiaWebView *view in views) {
+    NSString *key = view.transferKey;
+    if (![view unloadKeepingHistory]) return @{@"status" : @"busy", @"tabs" : tabs, @"heldBy" : @"history"};
+    [tabs addObject:key];
+  }
+  return @{@"status" : [engine unloadIdleProfile:p], @"tabs" : tabs};
+}
+
 + (NSArray<NSString *> *)loadedProfiles {
   return ardia_host::LoadedDataProfileNames();
+}
+
++ (NSDictionary<NSString *, NSString *> *)loadedProfilePaths {
+  NSMutableDictionary<NSString *, NSString *> *paths = [NSMutableDictionary dictionary];
+  for (NSString *name in ardia_host::LoadedDataProfileNames())
+    if (NSString *path = ardia_host::LoadedProfile(name).path) paths[name] = path;
+  return paths;
 }
 
 + (BOOL)stopCapture:(NSString *)tabId {
@@ -254,102 +293,84 @@ static void (^gQuitCancelledHandler)(void);
   return tab ? tab.tabId : -1;
 }
 
-+ (void)agentPage:(NSDictionary *)request completion:(void (^)(NSDictionary *))completion {
-  NSString *operation = request[@"operation"];
-  NSString *profile = request[@"profile"];
-  NSString *tabId = request[@"tab"];
-  NSString *expectedURL = request[@"url"];
-  NSSet *operations = [NSSet setWithArray:@[@"snapshot", @"click", @"fill", @"press_key", @"scroll", @"screenshot", @"navigate", @"script"]];
-  if (![operation isKindOfClass:NSString.class] || ![operations containsObject:operation] ||
-      ![profile isKindOfClass:NSString.class] || ![tabId isKindOfClass:NSString.class] || ![expectedURL isKindOfClass:NSString.class]) {
-    completion(@{@"error": @"Invalid agent operation"}); return;
-  }
-  NSMutableDictionary *authorization = [request mutableCopy];
-  BOOL (^allowed)(void) = ^BOOL {
-    authorization[@"allowed"] = @NO;
-    [NSNotificationCenter.defaultCenter postNotificationName:@"ArdiaAgentAuthorize" object:authorization];
-    return [authorization[@"allowed"] boolValue];
-  };
-  [ArdiaServices call:@"ac_cli_control" profile:@"" args:@{} completion:^(NSDictionary *status) {
-    ArdiaCoreTab *tab = ardia_host::TabWithAppTabId(tabId);
-    BOOL (^sameTarget)(void) = ^BOOL {
-      NSURL *url = [NSURL URLWithString:tab.url ?: @""];
-      return tab && !tab.closed && !tab.discarded && ardia_host::TabWithAppTabId(tabId) == tab &&
-        tab.profile == ardia_host::Profiles()[profile] && !ardia_host::IsPrivateProfile(profile) &&
-        (tab.profile != nil) && [@[@"http", @"https"] containsObject:url.scheme.lowercaseString] &&
-        url.host.length && !url.user.length && !url.password.length && [tab.url isEqualToString:expectedURL];
-    };
-    if (![status[@"state"] isEqual:@"off"] || !allowed() || !sameTarget()) {
-      completion(@{@"error": @"Agent access refused or target changed"}); return;
-    }
-    if ([operation isEqualToString:@"navigate"]) {
-      NSString *destination = request[@"destination"];
-      NSURL *url = [destination isKindOfClass:NSString.class] ? [NSURL URLWithString:destination] : nil;
-      if (![@[@"http", @"https"] containsObject:url.scheme.lowercaseString] || !url.host.length || url.user.length || url.password.length) {
-        completion(@{@"error": @"Only HTTP and HTTPS destinations are allowed"}); return;
-      }
-      [tab loadURL:destination userInitiated:NO];
-      completion(@{@"ok": @YES}); return;
-    }
-    if ([operation isEqualToString:@"screenshot"]) {
-      [tab devToolsCall:@"Page.captureScreenshot" params:@{@"format": @"png"} timeout:2.0 completion:^(NSDictionary *shot, NSString *error) {
-        if (!allowed() || !sameTarget() || ![shot[@"data"] isKindOfClass:NSString.class]) { completion(@{@"error": @"Screenshot unavailable or access revoked"}); return; }
-        if ([shot[@"data"] length] > 3 * 1024 * 1024) { completion(@{@"error": @"Screenshot too large; reduce the window size and retry"}); return; }
-        completion(@{@"data": shot[@"data"], @"mimeType": @"image/png"});
-      }];
-      return;
-    }
-    NSMutableDictionary *payload = [NSMutableDictionary dictionary];
-    for (NSString *key in @[@"connection", @"operation", @"url", @"snapshot", @"ref", @"text", @"key", @"delta", @"script"]) {
-      if (request[key]) payload[key] = request[key];
-    }
-    payload[@"snapshotId"] = NSUUID.UUID.UUIDString;
-    NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-    if (!json || json.length > 65536) { completion(@{@"error": @"Agent request too large"}); return; }
-    NSString *source = [NSString stringWithUTF8String:R"JS((p=>{
-      if(location.href!==p.url || !['http:','https:'].includes(location.protocol)) return {error:'Document changed'};
-      const key='__ardiaAgent_'+p.connection;
-      if(p.operation==='snapshot') {
-        const nodes=Array.from(document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[contenteditable="true"]')).filter(e=>e.getClientRects().length).slice(0,500);
-        const id=p.snapshotId; globalThis[key]={id,nodes,document};
-        return {snapshot:id,title:document.title,url:location.href,text:(document.body?.innerText||'').slice(0,40000),elements:nodes.map((e,i)=>({ref:String(i),tag:e.tagName.toLowerCase(),role:e.getAttribute('role'),name:(e.getAttribute('aria-label')||e.innerText||e.getAttribute('placeholder')||'').slice(0,300),type:e.getAttribute('type')}))};
-      }
-      const saved=globalThis[key];
-      if(!saved || saved.document!==document || saved.id!==p.snapshot) return {error:'Stale snapshot; take a new snapshot'};
-      if(p.operation==='script') return {value:Function(p.script)()};
-      const e=saved.nodes[Number(p.ref)];
-      if(p.operation==='scroll') { window.scrollBy(0,p.delta); return {ok:true}; }
-      if(!e || !e.isConnected || !e.getClientRects().length) return {error:'Element unavailable'};
-      if(p.operation==='click') { const a=e.closest('a[href]'); if(a && !['http:','https:'].includes(new URL(a.href,location.href).protocol)) return {error:'Privileged link refused'}; e.click(); return {ok:true}; }
-      if(p.operation==='fill') {
-        if(!['INPUT','TEXTAREA'].includes(e.tagName) || e.type==='file' || e.disabled || e.readOnly) return {error:'Element cannot be filled'};
-        const proto=e.tagName==='INPUT'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype;
-        const setter=Object.getOwnPropertyDescriptor(proto,'value').set; setter.call(e,p.text);
-        e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return {ok:true};
-      }
-      if(p.operation==='press_key') {
-        e.focus(); e.dispatchEvent(new KeyboardEvent('keydown',{key:p.key,bubbles:true}));
-        if(p.key==='Enter' && e.form) e.form.requestSubmit();
-        e.dispatchEvent(new KeyboardEvent('keyup',{key:p.key,bubbles:true}));return {ok:true};
-      }
-      return {error:'Unsupported operation'};
-    }))JS"];
-    NSString *expression = [NSString stringWithFormat:@"try { post('result', JSON.stringify(%@(%@))); } catch(e) { post('result', JSON.stringify({error:'Page operation failed'})); }", source, [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]];
-    __block BOOL settled = NO;
-    void (^finish)(NSDictionary *) = ^(NSDictionary *reply) {
-      if (settled) return;
-      settled = YES;
-      completion(reply);
-    };
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-      finish(@{@"error": @"Page operation timed out; action may have completed"});
+static NSMutableDictionary<NSString *, ArdiaCoreWindow *> *OffscreenWindows() {
+  static NSMutableDictionary<NSString *, ArdiaCoreWindow *> *windows = [NSMutableDictionary dictionary];
+  return windows;
+}
+
+static ArdiaCoreWindow *OffscreenWindowFor(ArdiaCoreProfile *profile) {
+  NSString *name = ardia_host::ProfileName(profile);
+  ArdiaCoreWindow *window = OffscreenWindows()[name];
+  if (window.window) return window;
+  window = [[ArdiaCoreWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1280, 800)];
+  if (!window.window) return nil;
+  window.internal = YES;
+  window.automation = YES;
+  OffscreenWindows()[name] = window;
+  return window;
+}
+
+static NSDictionary<NSString *, id> *OffscreenRefusal(NSString *reason) {
+  return @{@"ok" : @NO, @"reason" : reason};
+}
+
++ (void)cliMoveOffscreen:(NSString *)tabId tries:(NSInteger)tries completion:(void (^)(NSDictionary<NSString *, id> *moved))completion {
+  ArdiaCoreTab *tab = ardia_host::TabWithAppTabId(tabId);
+  ArdiaWebView *view = tab ? [ArdiaTabRegistry viewForTab:tab] : nil;
+  if (!tab || tab.closed || tab.discarded || !view) return completion(OffscreenRefusal(@"That tab has no page loaded."));
+  ArdiaCoreWindow *window = OffscreenWindowFor(tab.profile);
+  const ArdiaCoreAdoption adoption = window ? [window canAdoptTab:tab] : ArdiaCoreAdoptionRefused;
+  if (adoption == ArdiaCoreAdoptionBusy && tries > 0) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      [self cliMoveOffscreen:tabId tries:tries - 1 completion:completion];
     });
-    [tab evaluate:expression completion:^(NSString *result) {
-      if (!allowed() || !sameTarget()) { finish(@{@"error": @"Target changed or access revoked; action may have completed"}); return; }
-      id value = result ? [NSJSONSerialization JSONObjectWithData:[result dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
-      finish([value isKindOfClass:NSDictionary.class] ? value : @{@"error": @"No page result"});
-    }];
-  }];
+    return;
+  }
+  if (adoption != ArdiaCoreAdoptionAdopted) return completion(OffscreenRefusal(@"Ardia couldn't take that tab off-screen."));
+  if (![view releasePageForOffscreen]) return completion(OffscreenRefusal(@"That tab is shown in a window, so it can't go off-screen."));
+  if ([window adoptTab:tab] != ArdiaCoreAdoptionAdopted) {
+    [tab close];
+    return completion(OffscreenRefusal(@"Ardia couldn't take that tab off-screen, and closed it."));
+  }
+  NSView *page = tab.view, *host = window.hostView;
+  [page removeFromSuperview];
+  page.frame = host.bounds;
+  page.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  page.hidden = NO;
+  [host addSubview:page];
+  completion(@{@"ok" : @YES});
+}
+
++ (void)cliMoveOffscreen:(NSString *)tabId completion:(void (^)(NSDictionary<NSString *, id> *moved))completion {
+  [self cliMoveOffscreen:tabId tries:50 completion:completion];
+}
+
++ (void)cliCloseOffscreenTabs {
+  for (ArdiaCoreWindow *window in OffscreenWindows().allValues)
+    for (ArdiaCoreProfile *profile in ardia_host::LoadedProfiles())
+      for (ArdiaCoreTab *tab in [[window tabsForProfile:profile] copy]) [tab close];
+}
+
++ (NSDictionary<NSString *, id> *)cliHoldTabs:(NSArray<NSDictionary<NSString *, id> *> *)holds {
+  NSMutableArray<ArdiaCoreTab *> *tabs = [NSMutableArray array];
+  NSMutableArray<NSNumber *> *until = [NSMutableArray array];
+  NSMutableArray<NSNumber *> *live = [NSMutableArray array];
+  NSMutableArray<NSString *> *ids = [NSMutableArray array];
+  for (NSDictionary<NSString *, id> *hold in holds) {
+    id tabId = hold[@"tabId"];
+    id ends = hold[@"until"];
+    id drawing = hold[@"live"];
+    if (![tabId isKindOfClass:NSString.class] || ![ends isKindOfClass:NSNumber.class]) continue;
+    if (ArdiaCoreTab *tab = ardia_host::TabWithAppTabId(tabId)) {
+      [tabs addObject:tab];
+      [until addObject:ends];
+      [live addObject:@([drawing isKindOfClass:NSNumber.class] && [drawing boolValue])];
+      [ids addObject:tabId];
+    }
+  }
+  NSMutableIndexSet *placed = [NSMutableIndexSet indexSet];
+  NSInteger kept = [ArdiaCoreEngine holdTabsForCli:tabs until:until live:live marked:placed];
+  return @{@"kept" : @(kept), @"marked" : [ids objectsAtIndexes:placed]};
 }
 
 + (void)cliTabTargets:(NSArray<NSString *> *)tabIds completion:(void (^)(NSDictionary<NSString *, id> *targets))completion {
@@ -370,7 +391,7 @@ static void (^gQuitCancelledHandler)(void);
   dispatch_group_t pending = dispatch_group_create();
   for (NSString *tabId in tabIds) {
     ArdiaCoreTab *tab = ardia_host::TabWithAppTabId(tabId);
-    if (!tab || tab.closed || tab.discarded) {
+    if (!tab || tab.closed || tab.discarded || [ArdiaTabRegistry viewForTab:tab].awaitsFirstDocument) {
       record(tabId, nil);
       continue;
     }
@@ -403,16 +424,16 @@ static void (^gQuitCancelledHandler)(void);
     [sources addObject:@{
       @"id" : [NSString stringWithFormat:@"screen:%u:0", display.unsignedIntValue],
       @"kind" : @"screen",
-      @"name" : screen.localizedName ?: [NSString stringWithFormat:@"Screen %lu", (unsigned long)index],
+      @"name" : screen.localizedName.length ? screen.localizedName : [NSString stringWithFormat:@"Screen %lu", (unsigned long)index],
       @"width" : @(screen.frame.size.width),
       @"height" : @(screen.frame.size.height),
     }];
   }
+  if (ArdiaLaunchConfig.shared.background) return sources;
   NSArray *windows = CFBridgingRelease(
       CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-  const pid_t me = getpid();
   for (NSDictionary *w in windows) {
-    if ([w[(id)kCGWindowLayer] intValue] != 0 || [w[(id)kCGWindowOwnerPID] intValue] == me) continue;
+    if ([w[(id)kCGWindowLayer] intValue] != 0) continue;
     NSDictionary *bounds = w[(id)kCGWindowBounds];
     const CGFloat width = [bounds[@"Width"] doubleValue], height = [bounds[@"Height"] doubleValue];
     if (width < 50 || height < 50) continue;
@@ -431,12 +452,70 @@ static void (^gQuitCancelledHandler)(void);
   return sources;
 }
 
++ (BOOL)screenRecordingAllowed {
+  NSString *answer = [ArdiaLaunchConfig.shared testValue:@"screenRecording"];
+  if (answer.length) return [answer isEqualToString:@"allowed"];
+  if (ArdiaLaunchConfig.shared.background) return NO;
+  return CGPreflightScreenCaptureAccess();
+}
+
++ (BOOL)mayCaptureDesktopSource:(NSString *)sourceId {
+  if (!ArdiaLaunchConfig.shared.background) return YES;
+  if (![sourceId hasPrefix:@"screen:"] && ![sourceId hasPrefix:@"window:"]) return YES;
+  NSLog(@"[ardia] background mode: %@ capture refused, it would ask macOS for Screen Recording", [sourceId componentsSeparatedByString:@":"].firstObject);
+  return NO;
+}
+
++ (BOOL)requestScreenRecording {
+  if (self.screenRecordingAllowed) return YES;
+  if (ArdiaLaunchConfig.shared.background) {
+    NSLog(@"[ardia] background mode: Screen Recording request not shown");
+    return NO;
+  }
+  if (CGRequestScreenCaptureAccess()) return YES;
+  [NSWorkspace.sharedWorkspace
+      openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
+  return NO;
+}
+
 + (BOOL)isStarted {
   return ArdiaLaunchSequence.shared.engineRunning;
 }
 
 + (NSString *)dataDirectory {
   return gDataDirectory ?: @"";
+}
+
++ (void)beginPressLoop:(NSString *)name {
+  ardia_host::BeginPressLoop(name);
+}
+
++ (void)endPressLoop {
+  ardia_host::EndPressLoop();
+}
+
++ (void)notePointer:(NSEvent *)event swallowedBy:(NSString *)name {
+  ardia_host::NotePointer(event, name);
+}
+
++ (void)reportHoverLossAtQuit {
+  ardia_host::ReportHoverEpisodeAtQuit();
+}
+
++ (BOOL)hoverLossReportedAtQuitIsOpen {
+  return ardia_host::HoverEpisodeReportedAtQuitOpen();
+}
+
++ (NSInteger)hoverLossReportedAtQuitSeconds {
+  return ardia_host::HoverEpisodeReportedAtQuitSeconds();
+}
+
++ (void)markHoverLossCommittedAtQuit {
+  ardia_host::MarkHoverEpisodeCommittedAtQuit();
+}
+
++ (void)cancelHoverLossAtQuit {
+  ardia_host::CancelHoverEpisodeAtQuit();
 }
 
 + (NSDictionary<NSString *, id> *)engineInfo {
@@ -452,6 +531,8 @@ static void (^gQuitCancelledHandler)(void);
     @"popupWindows" : @(ardia_host::PopupWindowCount()),
     @"chromeWindows" : @(chromeWindows),
     @"keepAlive" : engine.keepAliveState ?: @"",
+    @"pictureInPictureCloses" : engine.pictureInPictureCloses ?: @"",
+    @"pictureInPictureGestures" : ardia_pip::GestureLog(),
     @"lastUsedProfile" : engine.defaultProfile.name ?: @"",
     @"focus" : ardia_host::FocusState(),
   };

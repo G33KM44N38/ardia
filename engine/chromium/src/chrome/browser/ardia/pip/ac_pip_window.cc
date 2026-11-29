@@ -33,6 +33,7 @@ namespace {
 
 constexpr base::TimeDelta kCloseFade = base::Milliseconds(100);
 constexpr base::TimeDelta kHideFade = base::Milliseconds(70);
+constexpr base::TimeDelta kSaveBoundsAfterMoves = base::Milliseconds(250);
 constexpr int kSeekButtonSize = 40;
 constexpr int kSeekButtonCenterOffset = 76;
 
@@ -63,7 +64,9 @@ ArdiaVideoOverlayWindow::ArdiaVideoOverlayWindow(
   hide_controls_timer_.Stop();
 }
 
-ArdiaVideoOverlayWindow::~ArdiaVideoOverlayWindow() = default;
+ArdiaVideoOverlayWindow::~ArdiaVideoOverlayWindow() {
+  SavePendingBounds();
+}
 
 void ArdiaVideoOverlayWindow::SetUpViews() {
   VideoOverlayWindowViews::SetUpViews();
@@ -239,7 +242,15 @@ void ArdiaVideoOverlayWindow::SetMediaPosition(
   ac_progress_bar_->SetMediaPosition(position);
 }
 
+gfx::Rect ArdiaVideoOverlayWindow::GetWorkAreaForWindow() const {
+  if (ac_opening_work_area_ && !views::Widget::IsVisible()) {
+    return *ac_opening_work_area_;
+  }
+  return VideoOverlayWindowViews::GetWorkAreaForWindow();
+}
+
 gfx::Rect ArdiaVideoOverlayWindow::CalculateAndUpdateWindowBounds() {
+  ac_opening_work_area_.reset();
   std::optional<gfx::Rect> saved;
   if (!has_been_shown_ || !views::Widget::IsVisible()) {
     saved = LoadArdiaPictureInPictureBounds();
@@ -256,6 +267,7 @@ gfx::Rect ArdiaVideoOverlayWindow::CalculateAndUpdateWindowBounds() {
     const gfx::Rect work_area =
         on_a_display ? screen->GetDisplayMatching(*saved).work_area()
                      : screen->GetPrimaryDisplay().work_area();
+    ac_opening_work_area_ = work_area;
     UpdateMaxSize(work_area);
     gfx::Rect rect = *saved;
     gfx::Size size = rect.size();
@@ -290,6 +302,8 @@ gfx::Rect ArdiaVideoOverlayWindow::CalculateAndUpdateWindowBounds() {
   return VideoOverlayWindowViews::CalculateAndUpdateWindowBounds();
 }
 
+void ArdiaVideoOverlayWindow::SetForcedTucking(bool tuck) {}
+
 void ArdiaVideoOverlayWindow::ShowInactive() {
   ac_hide_timer_.Stop();
   ResetArdiaPictureInPictureFade(GetNativeWindow());
@@ -304,6 +318,7 @@ void ArdiaVideoOverlayWindow::ShowInactive() {
 }
 
 void ArdiaVideoOverlayWindow::Hide() {
+  SavePendingBounds();
   RemoveOverlayViewIfExists();
   if (fade_animator_) {
     fade_animator_->CancelAndReset();
@@ -353,6 +368,7 @@ void ArdiaVideoOverlayWindow::HideIdleControlsUnlessPointerOnControl() {
 }
 
 void ArdiaVideoOverlayWindow::OnNativeWidgetDestroyed() {
+  SavePendingBounds();
   views::Widget::OnNativeWidgetDestroyed();
   const bool should_pause_video = false;
   controller_->OnWindowDestroyed(should_pause_video);
@@ -372,7 +388,19 @@ void ArdiaVideoOverlayWindow::OnNativeWidgetSizeChanged(
 void ArdiaVideoOverlayWindow::MaybeSaveBounds() {
   if (has_been_shown_ && !is_tucking_forced_ && views::Widget::IsVisible() &&
       !ac_hide_timer_.IsRunning()) {
-    SaveArdiaPictureInPictureBounds(GetBounds());
+    ac_pending_bounds_ = GetBounds();
+    ac_save_bounds_timer_.Start(
+        FROM_HERE, kSaveBoundsAfterMoves,
+        base::BindOnce(&ArdiaVideoOverlayWindow::SavePendingBounds,
+                       base::Unretained(this)));
+  }
+}
+
+void ArdiaVideoOverlayWindow::SavePendingBounds() {
+  ac_save_bounds_timer_.Stop();
+  if (const std::optional<gfx::Rect> bounds =
+          std::exchange(ac_pending_bounds_, std::nullopt)) {
+    SaveArdiaPictureInPictureBounds(*bounds);
   }
 }
 

@@ -4,6 +4,7 @@ import type { ParkedPins, Tab } from "../browser/types";
 import { dataGroups, dataIdOf, sharingProfiles } from "../profiles/profiles";
 import { isRegularWindow } from "../windows/small";
 import { writingFromSync } from "./syncWrites";
+import { noteTopAppsSharing, sharingStartedBySync } from "../telemetry/topAppsSharing";
 import { conform, pinnedGroupsOf, pinsMayDiffer, profilesOf, sectionOf, tileSig, union, type Item, type Section } from "./pinMirror";
 
 type Sharing = Pick<BrowserState, "profiles">;
@@ -25,7 +26,7 @@ export function topAppsShared(s: Sharing, a: string, b: string): boolean {
 export const sameTopApp = (s: Sharing, a: Pick<Tab, "pin" | "profileId">, b: Pick<Tab, "pin" | "profileId">) =>
   isTopApp(a) && isTopApp(b) && topAppsShared(s, a.profileId, b.profileId);
 
-export function topAppCircles(s: Circles): string[][] {
+function topAppCircles(s: Circles): string[][] {
   return dataGroups(s)
     .map((g) => g.profileIds.filter((id) => s.profiles[id]!.shareTopApps))
     .filter((ids) => ids.length > 1);
@@ -74,7 +75,7 @@ function withParkedTiles(s: BrowserState, profileId: string, tiles: Item[]): Bro
   const entries: ParkedPin[] = tiles.map(({ tab }) => {
     const id = pinKeyOf(tab);
     const was = old.get(id);
-    const kept = { pin: tab.pin, customTitle: tab.customTitle, customIcon: tab.customIcon, pinnedUrl: tab.pinnedUrl };
+    const kept = { pin: tab.pin, customTitle: tab.customTitle, customIcon: tab.customIcon, tileLetters: tab.tileLetters, reopenAtPinnedUrl: tab.reopenAtPinnedUrl, pinnedUrl: tab.pinnedUrl };
     const home = tab.pinnedUrl || tab.url;
     return was && (was.pinnedUrl || was.url) === home ? { ...was, ...kept } : { ...snapshotTab(tab), url: home, profileId, id, groupId: null };
   });
@@ -87,7 +88,7 @@ type Member = { window: string | null; profileId: string };
 
 const keyOf = (i: Item) => pinKeyOf(i.tab);
 
-const EDITABLE = ["pinnedUrl", "customTitle", "customIcon", "pin"] as const;
+const EDITABLE = ["pinnedUrl", "customTitle", "customIcon", "tileLetters", "reopenAtPinnedUrl", "pin"] as const;
 const sameField = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 function withChange(target: Item[], before: Item[], after: Item[], blocked: Set<string>): Item[] {
@@ -139,6 +140,7 @@ export function mirrorTopApps(s: BrowserState, prev: BrowserState): BrowserState
   const recorded = key !== s.topAppsMerged ? { ...s, topAppsMerged: key } : s;
   const onlyRecorded = recorded === s ? null : recorded;
   if (!key) return onlyRecorded;
+  if (!onlyRecorded && s.parkedPins === prev.parkedPins && (writingFromSync() || !pinsMayDiffer(s, prev))) return null;
   const circles = topAppCircles(s);
   const merged = s.topAppsMerged.split("|").map((k) => new Set(k.split(",")));
   const joining = new Set(circles.filter((c) => !merged.some((m) => c.every((id) => m.has(id)))).map(circleKey));
@@ -149,6 +151,19 @@ export function mirrorTopApps(s: BrowserState, prev: BrowserState): BrowserState
   const prevGroups = pinnedGroupsOf(prev);
   const hadPlace = (p: string) => shownAnywhere(prev, p);
   let next: BrowserState = kept ?? recorded;
+  const copiedProfiles = new Set<string>();
+  let copiedTiles = 0;
+  let removedTiles = 0;
+  const copiedCircles = new Set<string>();
+  const copied = (circle: string[], profileId: string, own: Item[], tiles: Item[]) => {
+    copiedCircles.add(circleKey(circle));
+    if (copiedProfiles.has(profileId)) return;
+    copiedProfiles.add(profileId);
+    const had = new Set(own.map((x) => pinKeyOf(x.tab)));
+    const has = new Set(tiles.map((x) => pinKeyOf(x.tab)));
+    copiedTiles += [...has].filter((key) => !had.has(key)).length;
+    removedTiles += [...had].filter((key) => !has.has(key)).length;
+  };
   for (const circle of circles) {
     const turnedOn = joining.has(circleKey(circle));
     if (!turnedOn && writingFromSync()) continue;
@@ -192,11 +207,24 @@ export function mirrorTopApps(s: BrowserState, prev: BrowserState): BrowserState
       if (tiles.map((x) => tileSig(x.tab)).join("\n") === sigs[i]) return;
       if (!w) {
         next = withParkedTiles(next, p, tiles);
+        copied(circle, p, own, tiles);
         return;
       }
       if (!next.windows[w]) return;
       const section = sectionOf(next, next.windows[w]!, p, pinnedGroupsOf(next));
       next = conform(next, w, p, { ...section, items: [...section.items.filter((x) => x.group || !isTopApp(x.tab)), ...tiles] });
+      copied(circle, p, own, tiles);
+    });
+  }
+  if (copiedProfiles.size) {
+    noteTopAppsSharing("top_apps_mirrored", {
+      circles: circles.length,
+      joining_circles: joining.size,
+      circles_changed: copiedCircles.size,
+      profiles_changed: copiedProfiles.size,
+      tiles: copiedTiles,
+      tiles_removed: removedTiles,
+      from_sync: writingFromSync() || sharingStartedBySync(),
     });
   }
   return next === s ? null : next;

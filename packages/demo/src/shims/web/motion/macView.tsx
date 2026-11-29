@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useRef, type ComponentType, type ForwardedRef, type ReactNode } from "react";
 import { Animated as WebAnimated, Pressable as WebPressable, StyleSheet, View as WebView } from "react-native-web";
 import "./sidebarEdge";
+import { borderBoxClip } from "./borderClip";
 import { currentPointer, watchPointer, type PointerSample } from "./pointer";
 
 type MouseHandler = (e: MacMouseEvent) => void;
@@ -68,21 +69,24 @@ function contains(node: HTMLElement, p: PointerSample) {
   return r.width > 0 && r.height > 0 && p.clientX >= r.left && p.clientX < r.right && p.clientY >= r.top && p.clientY < r.bottom;
 }
 
+function settle(t: Tracked, p: PointerSample | null) {
+  const node = t.node();
+  if (!node) return;
+  const inside = !!p && contains(node, p);
+  if (inside === t.inside) return;
+  t.inside = inside;
+  const handler = inside ? t.enter() : t.leave();
+  if (handler) handler(macEvent(node, p ?? OUTSIDE));
+}
+
 function updateTracked(p: PointerSample | null) {
-  for (const t of [...tracked]) {
-    const node = t.node();
-    if (!node) continue;
-    const inside = !!p && contains(node, p);
-    if (inside === t.inside) continue;
-    t.inside = inside;
-    const handler = inside ? t.enter() : t.leave();
-    if (handler) handler(macEvent(node, p ?? OUTSIDE));
-  }
+  for (const t of [...tracked]) settle(t, p);
 }
 
 function track(entry: Tracked) {
   tracked.add(entry);
   stopTracking ??= watchPointer(updateTracked);
+  settle(entry, currentPointer());
   return () => {
     tracked.delete(entry);
     if (tracked.size || !stopTracking) return;
@@ -126,11 +130,7 @@ function useMacBehaviour(props: MacProps) {
 
   useEffect(() => {
     if (!geometric) return;
-    const entry: Tracked = { node: () => node.current, enter: () => latest.current.onMouseEnter, leave: () => latest.current.onMouseLeave, inside: false };
-    const el = node.current;
-    const p = currentPointer();
-    if (el && p) entry.inside = contains(el, p);
-    return track(entry);
+    return track({ node: () => node.current, enter: () => latest.current.onMouseEnter, leave: () => latest.current.onMouseLeave, inside: false });
   }, [geometric]);
 
   const domHover = geometric
@@ -165,31 +165,27 @@ function strip(props: MacProps) {
 
 const BaseView = WebView as unknown as ComponentType<Record<string, unknown>>;
 
-type ClipStyle = { overflow?: string; borderWidth?: number; borderTopWidth?: number; borderRightWidth?: number; borderBottomWidth?: number; borderLeftWidth?: number };
-
-const BORDER_BOX_CLIP = { overflow: "clip", overflowClipMargin: "border-box" };
-
 function clipAtBorderBox(style: unknown) {
-  if (!style) return style;
-  const flat = StyleSheet.flatten(style as never) as ClipStyle | undefined;
-  if (flat?.overflow !== "hidden") return style;
-  const bordered = [flat.borderWidth, flat.borderTopWidth, flat.borderRightWidth, flat.borderBottomWidth, flat.borderLeftWidth].some((w) => (w ?? 0) > 0);
-  if (!bordered) return style;
-  return [style, BORDER_BOX_CLIP];
+  const clip = style ? borderBoxClip(StyleSheet.flatten(style as never) as Record<string, unknown> | undefined) : null;
+  return { style: clip ? [style, clip.style] : style, ring: clip?.ring ?? null };
 }
 
 export const MacView = forwardRef<unknown, MacProps>(function MacView(props, ref) {
   const { node, domHover } = useMacBehaviour(props);
+  const clip = clipAtBorderBox(props.style);
   return (
     <BaseView
       {...strip(props)}
       {...domHover}
-      style={clipAtBorderBox(props.style)}
+      style={clip.style}
       ref={(value: HTMLElement | null) => {
         node.current = value;
         assign(ref, value);
       }}
-    />
+    >
+      {props.children}
+      {clip.ring ? <div aria-hidden data-border-ring="" style={clip.ring} /> : null}
+    </BaseView>
   );
 }) as unknown as typeof WebView;
 

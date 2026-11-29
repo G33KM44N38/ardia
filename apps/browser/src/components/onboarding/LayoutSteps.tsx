@@ -3,13 +3,19 @@ import { View } from "react-native";
 import { space } from "../ui/tokens";
 import { durationTitle } from "../../lib/time";
 import { DEFAULT_SETTINGS, type PeekModifier, type Settings } from "../../state/settings/settings";
-import { ChoiceList, useMockFocus, type ChoiceOption } from "./ChoiceList";
-import { MockPanel, useScreen } from "./Screen";
-import { confirmAnswer, previewLive, PRESET_NAMES, PRESETS, setOnboardingDraft, skipStep, useOnboarding, type Preset, type QuestionId } from "../../state/onboarding/onboarding";
+import { ChoiceList, type ChoiceOption, type MockFocus } from "./ChoiceList";
+import { useScreen } from "./Screen";
+import { useSection, useSharedMockFocus } from "./sectionContext";
+import { confirmAnswer, previewLive, PRESET_NAMES, PRESETS, setOnboardingDraft, skipStep, touchedOrPresetPatch, useOnboarding, type Preset, type QuestionId } from "../../state/onboarding/onboarding";
 import { keysOf, questionKeys, useQuestions } from "../../state/onboarding/questions";
+import { placementCard, placementFromCard } from "../../state/omnibox/barPlacement";
 import { StepActions, StepLayout } from "./StepLayout";
 import { OptionCard } from "./OptionCard";
 import { OptionRow } from "./Parts";
+import { keyText } from "../../state/commands/keyText";
+import { PLATFORM_TERMS } from "../../lib/platformTerms";
+import { noteSettingsPick } from "../../state/telemetry/settingsPickerCounts";
+import { CTRL_TAB_ANSWERS, ctrlTabAnswerOf, ctrlTabAnswerPatch, type CtrlTabAnswer } from "../settings/ctrlTabChoices";
 
 export function Page({
   id,
@@ -20,16 +26,18 @@ export function Page({
   picked,
   preview,
   onConfirm,
+  holdScroll,
   children,
 }: {
   id: QuestionId;
   title: string;
-  subtitle: string;
+  subtitle?: string;
   tag?: string;
   patch: Partial<Settings>;
   picked: string[];
-  preview: ReactNode;
+  preview?: ReactNode;
   onConfirm?: () => void;
+  holdScroll?: boolean;
   children: ReactNode;
 }) {
   return (
@@ -38,21 +46,20 @@ export function Page({
       title={title}
       subtitle={subtitle}
       tag={tag}
+      preview={preview}
       actions={<StepActions onContinue={() => {
             onConfirm?.();
             confirmAnswer(id, patch, picked);
-          }} onSkip={() => skipStep()} />}
-      preview={preview}
+          }} onSkip={() => skipStep("question")} holdScroll={holdScroll} />}
     >
       {children}
     </StepLayout>
   );
 }
 
-export function useQuestion(step: "layout" | "tabs" | "look") {
-  const sub = useOnboarding((s) => s.sub);
-  const id = useQuestions(step)[sub]?.id;
-  return { id, focus: useMockFocus(id) };
+export function useQuestion() {
+  const { id, active } = useSection();
+  return { id, active, focus: useSharedMockFocus() };
 }
 
 export function change(patch: Partial<Settings>, live = false) {
@@ -72,7 +79,7 @@ const ADDRESS_CHOICES: ChoiceOption<Settings["addressBar"]>[] = [
 ];
 const CMDL_CHOICES: ChoiceOption<Settings["commandBarPlacement"]>[] = [
   { value: "field", preview: "cmdl-field", title: "Under the address", subtitle: "Drops down from the field, as in Dia" },
-  { value: "centred", preview: "cmdl-centred", title: "In the centre", subtitle: "Floats over the page, as in Arc" },
+  { value: "centred", preview: "cmdl-centred", title: "In the center", subtitle: "Floats over the page, as in Arc" },
 ];
 
 function styleOf(values: Pick<Settings, (typeof LAYOUT_KEYS)[number]>, preset: Preset) {
@@ -83,11 +90,12 @@ function styleOf(values: Pick<Settings, (typeof LAYOUT_KEYS)[number]>, preset: P
 }
 
 export function LayoutStep() {
-  const { id, focus } = useQuestion("layout");
-  const { values, mock } = useScreen(LAYOUT_KEYS);
+  const { id, active, focus } = useQuestion();
+  const { values } = useScreen(LAYOUT_KEYS);
   const preset = useOnboarding((s) => s.preset);
-  useEffect(() => previewLive(values), []);
-  const preview = <MockPanel settings={mock} focus={focus.focus} />;
+  useEffect(() => {
+    if (active) previewLive(values);
+  }, [active]);
   const tag = styleOf(values, preset);
   const top = values.tabLayout === "top";
 
@@ -100,7 +108,6 @@ export function LayoutStep() {
         tag={tag}
         patch={{ addressBar: values.addressBar }}
         picked={[values.addressBar === "sidebar" ? "Address in the sidebar" : "Address in the toolbar"]}
-        preview={preview}
       >
         <ChoiceList options={ADDRESS_CHOICES} value={values.addressBar} onChange={(addressBar) => change({ addressBar }, true)} mock={focus} />
       </Page>
@@ -109,17 +116,16 @@ export function LayoutStep() {
     return (
       <Page
         id={id}
-        title="Where does ⌘L open?"
+        title={`Where does ${keyText("⌘L")} open?`}
         subtitle="The command bar, for going anywhere."
         tag={tag}
         patch={{ commandBarPlacement: values.commandBarPlacement }}
-        picked={[values.commandBarPlacement === "centred" ? "⌘L opens in the centre" : "⌘L opens under the address"]}
-        preview={preview}
+        picked={[values.commandBarPlacement !== "field" ? `${keyText("⌘L")} opens in the center` : `${keyText("⌘L")} opens under the address`]}
       >
         <ChoiceList
           options={CMDL_CHOICES}
-          value={values.commandBarPlacement}
-          onChange={(commandBarPlacement) => change({ commandBarPlacement }, true)}
+          value={placementCard(values.commandBarPlacement)}
+          onChange={(card) => change({ commandBarPlacement: placementFromCard(card, values.commandBarPlacement) }, true)}
           mock={focus}
         />
       </Page>
@@ -132,7 +138,6 @@ export function LayoutStep() {
       tag={tag}
       patch={{ tabLayout: values.tabLayout }}
       picked={[top ? "Tabs along the top" : "Tabs in the sidebar"]}
-      preview={preview}
     >
       <ChoiceList options={TAB_CHOICES} value={values.tabLayout} onChange={(tabLayout) => change({ tabLayout }, true)} mock={focus} />
     </Page>
@@ -157,26 +162,33 @@ const WINDOW_CHOICES: ChoiceOption<boolean>[] = [
   { value: false, preview: "windows-separate", title: "Separate", subtitle: "Each window has its own tabs" },
   { value: true, preview: "windows-shared", title: "Shared", subtitle: "Every window shows the same tabs, as in Arc" },
 ];
+const CTRL_TAB_KEY = PLATFORM_TERMS.switchTabsKey;
+const CTRL_TAB_OPTIONS: ChoiceOption<CtrlTabAnswer | null>[] = CTRL_TAB_ANSWERS.map((c) => ({ value: c.value, preview: `ctrltab-${c.value}` as const, title: c.title, subtitle: c.caption }));
+const CTRL_TAB_KEYS = ["tabSwitcherOrder", "tabSwitcherView"] as const;
+const CTRL_TAB_PICKED: Record<CtrlTabAnswer, string> = {
+  step: `${CTRL_TAB_KEY} steps through your tabs`,
+  switcher: `${CTRL_TAB_KEY} opens the recent tabs switcher`,
+};
 const TIDY_AFTER = [
   { value: 12 * 60, title: "12 h" },
   { value: 24 * 60, title: "1 day" },
   { value: 7 * 24 * 60, title: "1 week" },
 ];
 const PEEK_WITH: { value: PeekModifier; title: string }[] = [
-  { value: "shift", title: "⇧-click" },
-  { value: "alt", title: "⌥-click" },
+  { value: "shift", title: `${keyText("⇧")}-click` },
+  { value: "alt", title: `${keyText("⌥")}-click` },
   { value: "off", title: "Off" },
 ];
 
 const tidyLabel = (minutes: number) => (minutes !== TIDY_AFTER[0]!.value && TIDY_AFTER.find((o) => o.value === minutes)?.title) || durationTitle(minutes);
 
 export function TabsStep() {
-  const { id, focus } = useQuestion("tabs");
+  const { id, focus } = useQuestion();
   const { values, mock } = useScreen(keysOf("tabs"));
   const top = mock.tabLayout === "top";
   const tidy = values.cleanUpInactiveTabsAfterMinutes;
-  const preview = <MockPanel settings={mock} focus={focus.focus} />;
 
+  if (id === "ctrlTab") return <CtrlTabQuestion focus={focus} />;
   if (id === "newTabPosition") {
     const options: ChoiceOption<Settings["newTabPosition"]>[] = [
       { value: "bottom", preview: "newtabpos-bottom", title: top ? "On the right" : "At the bottom", subtitle: top ? "After your other tabs, as in Dia" : "Under your other tabs, as in Dia" },
@@ -190,7 +202,6 @@ export function TabsStep() {
         subtitle="Where a tab lands when you open it."
         patch={{ newTabPosition: values.newTabPosition, newTabButtonPosition: values.newTabButtonPosition }}
         picked={[]}
-        preview={preview}
       >
         <ChoiceList options={options} value={values.newTabPosition} onChange={(newTabPosition) => change({ newTabPosition, newTabButtonPosition: newTabPosition === "top" ? "top" : "bottom" })} mock={focus} />
       </Page>
@@ -204,7 +215,6 @@ export function TabsStep() {
         subtitle="Tabs you opened and forgot."
         patch={{ cleanUpInactiveTabsAfterMinutes: tidy }}
         picked={[tidy === null ? "Old tabs stay until you close them" : `Old tabs tidy up after ${tidyLabel(tidy)}`]}
-        preview={preview}
       >
         <ChoiceList
           options={TIDY_CHOICES}
@@ -230,7 +240,6 @@ export function TabsStep() {
         subtitle="What Ardia opens to."
         patch={{ restoreSession: values.restoreSession }}
         picked={values.restoreSession ? [] : ["Ardia starts fresh each launch"]}
-        preview={preview}
       >
         <ChoiceList options={QUIT_CHOICES} value={values.restoreSession} onChange={(restoreSession) => change({ restoreSession })} mock={focus} />
       </Page>
@@ -243,7 +252,6 @@ export function TabsStep() {
         subtitle="How windows share what's open."
         patch={{ shareTabsAcrossWindows: values.shareTabsAcrossWindows }}
         picked={values.shareTabsAcrossWindows ? ["Windows share their tabs"] : []}
-        preview={preview}
       >
         <ChoiceList
           options={WINDOW_CHOICES}
@@ -259,17 +267,16 @@ export function TabsStep() {
         id={id}
         title="A few more tab habits"
         subtitle="Small things Arc and Dia do differently."
-        patch={Object.fromEntries(TABS_MORE.map((k) => [k, values[k]]))}
+        patch={touchedOrPresetPatch(TABS_MORE, values)}
         picked={[]}
-        preview={preview}
       >
         <View style={{ gap: space.m }}>
           <OptionCard control="check" title="Top Apps grow with the sidebar" subtitle="Up to four across, as in Arc" selected={values.balancedTopApps} onPress={() => change({ balancedTopApps: !values.balancedTopApps })} />
           <OptionRow title="Peek a link with" value={values.peekModifier} options={PEEK_WITH} onChange={(peekModifier) => change({ peekModifier })} />
-          <OptionCard control="check" title="⌘Z reopens closed tabs" subtitle="Outside text fields, as in Arc" selected={values.undoReopensClosedTab} onPress={() => change({ undoReopensClosedTab: !values.undoReopensClosedTab })} />
+          <OptionCard control="check" title={`${keyText("⌘Z")} reopens closed tabs`} subtitle="Outside text fields, as in Arc" selected={values.undoReopensClosedTab} onPress={() => change({ undoReopensClosedTab: !values.undoReopensClosedTab })} />
           <OptionCard
             control="check"
-            title="⌘-click on a link makes a tab group"
+            title={`${keyText("⌘")}-click on a link makes a tab group`}
             subtitle="Keeps related tabs together"
             selected={values.cmdClickCreatesTabGroup}
             onPress={() => change({ cmdClickCreatesTabGroup: !values.cmdClickCreatesTabGroup })}
@@ -280,13 +287,29 @@ export function TabsStep() {
   return (
     <Page
       id="newTab"
-      title="What does ⌘T open?"
+      title={`What does ${keyText("⌘T")} open?`}
       subtitle="What you see when you open a tab."
       patch={{ newTabOpens: values.newTabOpens }}
-      picked={[values.newTabOpens === "commandBar" ? "⌘T opens the command bar" : "⌘T opens the New Tab page"]}
-      preview={preview}
+      picked={[values.newTabOpens === "commandBar" ? `${keyText("⌘T")} opens the command bar` : `${keyText("⌘T")} opens the New Tab page`]}
     >
       <ChoiceList options={NEW_TAB_CHOICES} value={values.newTabOpens} onChange={(newTabOpens) => change({ newTabOpens })} mock={focus} />
+    </Page>
+  );
+}
+
+function CtrlTabQuestion({ focus }: { focus: MockFocus }) {
+  const { values } = useScreen(CTRL_TAB_KEYS);
+  const answer = ctrlTabAnswerOf(values);
+  return (
+    <Page
+      id="ctrlTab"
+      title={`What does ${CTRL_TAB_KEY} do?`}
+      subtitle="How you switch tabs from the keyboard."
+      patch={{ tabSwitcherOrder: values.tabSwitcherOrder, tabSwitcherView: values.tabSwitcherView }}
+      picked={answer ? [CTRL_TAB_PICKED[answer]] : []}
+      onConfirm={() => noteSettingsPick("tabSwitcherOrder", values.tabSwitcherOrder === "recent" ? "recent" : "in_order")}
+    >
+      <ChoiceList options={CTRL_TAB_OPTIONS} value={answer} onChange={(picked) => picked && change(ctrlTabAnswerPatch(picked, values.tabSwitcherView), true)} mock={focus} />
     </Page>
   );
 }

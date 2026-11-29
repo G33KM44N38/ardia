@@ -4,13 +4,22 @@ import { webviews } from "../../platform/webviews";
 import { useBrowser, type BrowserState } from "../browser/store";
 import { activeTabId } from "../browser/model";
 import { isEmptyCardTab, NEW_TAB_BAR_POLICY, newTabOpensBar } from "./newTabBarPolicy";
+import { hasPage } from "../tabs/pageSession";
 import { isSmall } from "../windows/small";
 import type { NewTabTarget } from "../browser/types";
+import { notePageOverlay } from "../telemetry/usage";
+import type { ConsentToken } from "../telemetry/client";
+import { noteCommandBarKeyDismissal } from "../telemetry/inlineCompletionCounts";
+import { noteBarLoad } from "../telemetry/barLoadFocus";
+import { navigateTyped, noteTypedOpen } from "../plugins/typedAddresses";
+import { focusHeroBar } from "./barState";
+import { heldBarDismissed } from "./barKeyLoss";
 
 export { isEmptyCardTab };
 
 const store = () => useBrowser.getState();
 const IN_LIST: NewTabTarget = { kind: "list" };
+const shownUnasked = new WeakSet<object>();
 
 function barTarget(s: BrowserState, windowId: string, target: NewTabTarget): NewTabTarget {
   if (target.kind !== "list") return target;
@@ -29,10 +38,31 @@ export function showNewTabBar(windowId: string, target: NewTabTarget = IN_LIST):
   return true;
 }
 
+const openedByCommandKey = new WeakSet<object>();
+
+export function showNewTabBarForCommandKey(windowId: string): boolean {
+  if (!showNewTabBar(windowId)) return false;
+  const panel = store().windowUi[windowId]?.panel;
+  if (panel) openedByCommandKey.add(panel);
+  return true;
+}
+
+export const commandKeyOpenedNewTabBar = (panel: object | undefined) => !!panel && openedByCommandKey.has(panel);
+
+export function dismissNewTabBarByCommandKey(windowId: string, consent: ConsentToken | null) {
+  closeNewTabBar(windowId);
+  const now = store();
+  const active = activeTabId(now, windowId);
+  if (active && !now.tabs[active]?.url) focusHeroBar(windowId, active);
+  noteCommandBarKeyDismissal(consent);
+}
+
 export function toggleNewTabBar(windowId: string, target: NewTabTarget = IN_LIST): boolean {
   const s = store();
   if (!barOpensHere(s, windowId)) return false;
-  if (s.windowUi[windowId]?.panel.newTab) closeNewTabBar(windowId);
+  const panel = s.windowUi[windowId]?.panel;
+  if (panel?.newTab && shownUnasked.delete(panel)) notePageOverlay("newTabBarKept");
+  else if (panel?.newTab) closeNewTabBar(windowId);
   else s.openPanel(windowId, "", barTarget(s, windowId, target));
   return true;
 }
@@ -56,38 +86,63 @@ export function openAtNewTabTarget(windowId: string, target: NewTabTarget, url: 
   const s = store();
   if (!s.windows[windowId]) return;
   const into = target.kind === "into" ? s.tabs[target.tabId] : undefined;
-  if (into && into.windowId === windowId && isEmptyCardTab(s, into)) return store().navigate(into.id, url, { gated });
+  if (into && into.windowId === windowId && isEmptyCardTab(s, into)) {
+    navigateTyped(into.id, url, () => store().navigate(into.id, url, { gated }));
+    return noteBarLoad(into.id);
+  }
   const group = target.kind === "group" ? s.groups[target.groupId] : undefined;
   if (group && group.windowId === windowId && group.profileId === s.windows[windowId]!.profileId) {
     const id = store().newTabInGroup(group.id);
     if (!id) return;
-    store().navigate(id, url, { gated });
-    return store().activate(id);
+    navigateTyped(id, url, () => store().navigate(id, url, { gated }));
+    store().activate(id);
+    return noteBarLoad(id);
   }
-  store().newTab(windowId, { url, newTabCommand: true, gated });
+  const opened = store().newTab(windowId, { url, newTabCommand: true, gated });
+  noteTypedOpen(opened, url);
+  noteBarLoad(opened);
 }
 
 const launchTabs = new Set<string>();
+const launchCards = new Map<string, string>();
 const shownOver = new Set<string>();
 
 export function showOnceOverEmptyCard(windowId: string, tabId: string) {
   if (!NEW_TAB_BAR_POLICY.showOnceOverNewEmptyWindow || shownOver.has(tabId)) return;
+  const s = store();
+  const tab = s.tabs[tabId];
+  if (!tab || hasPage(tab)) return;
   shownOver.add(tabId);
   if (launchTabs.has(tabId) && !NEW_TAB_BAR_POLICY.showOnLaunch) return;
+  if (activeTabId(s, windowId) !== tabId || s.windowUi[windowId]?.panel.open || !showNewTabBar(windowId)) return;
+  const shown = store().windowUi[windowId]?.panel;
+  if (!shown) return;
+  shownUnasked.add(shown);
+  if (launchCards.get(windowId) === tabId) notePageOverlay("newTabBarOnLaunch");
+}
+
+function noteLaunchCards() {
   const s = store();
-  if (activeTabId(s, windowId) === tabId && !s.windowUi[windowId]?.panel.open) showNewTabBar(windowId);
+  for (const windowId of s.windowOrder) {
+    const tabId = activeTabId(s, windowId);
+    if (tabId) launchCards.set(windowId, tabId);
+  }
 }
 
 function dismissBars(except?: string) {
   const s = store();
-  for (const [windowId, ui] of Object.entries(s.windowUi)) if (windowId !== except && ui.panel.newTab) s.closePanel(windowId);
+  for (const [windowId, ui] of Object.entries(s.windowUi)) {
+    if (windowId === except || !ui.panel.newTab) continue;
+    heldBarDismissed(windowId);
+    s.closePanel(windowId);
+  }
 }
 
 export function startNewTabBar() {
   for (const id of Object.keys(store().tabs)) launchTabs.add(id);
-  if (!NEW_TAB_BAR_POLICY.dismissOnWindowDeactivation) return;
+  queueMicrotask(noteLaunchCards);
   onAppEvent((e) => {
-    if (e.type === "resignActive" || e.type === "screenLocked") dismissBars();
+    if (e.type === "screenLocked" || (e.type === "resignActive" && NEW_TAB_BAR_POLICY.dismissOnWindowDeactivation)) dismissBars();
   });
   onWindowEvent((e) => {
     if (e.type === "focus") dismissBars(e.id);

@@ -11,7 +11,7 @@ export function AgentsSection() {
   return <>
     <SectionHeader anchor="advanced.agents" />
     <Group>
-      <Row anchor="advanced.agents" description={state.reason ?? "Approve each new identity. Temporary access ends after one hour or on disconnect. Remembered access keeps your chosen scopes across restarts until revoked. Command-line control must be off."}>
+      <Row anchor="advanced.agents" description={state.reason ?? "Approve each new identity. Temporary access ends after one hour or on disconnect. Remembered access keeps your chosen scopes across restarts until revoked. “Let programs control Ardia” must be off."}>
         <Toggle accessibilityLabel="Allow agent connections" value={state.enabled} onChange={value => void setAgentControl(value)} />
       </Row>
       {state.enabled && !state.sessions.length ? <View style={{ padding: space.l }}><Text size="small">Waiting for an agent. Connect with the ardia-fork-mcp helper, then approve it here.</Text></View> : null}

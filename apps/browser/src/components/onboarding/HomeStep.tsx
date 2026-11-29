@@ -13,16 +13,19 @@ import { Checkbox, Symbol, Text } from "../ui";
 import { capsule, space } from "../ui/tokens";
 import { ChoiceCard } from "./ChoiceCard";
 import { OptionCard } from "./OptionCard";
-import { confirmAnswer, recordDefaultBrowserTrial, setOnboardingDraft, setOnboardingExtras, skipStep, useOnboarding } from "../../state/onboarding/onboarding";
-import { ChoiceList, useMockFocus, type ChoiceOption } from "./ChoiceList";
+import { confirmAnswer, confirmDefaultBrowserAnswer, recordDefaultBrowserTrial, setOnboardingDraft, setOnboardingExtras, skipStep, useOnboarding } from "../../state/onboarding/onboarding";
+import { probeOnboardingSystem, type OnboardingSystem } from "../../state/onboarding/systemProbe";
+import { ChoiceList, type ChoiceOption } from "./ChoiceList";
+import { onboardingMotion } from "./tokens";
 import { useOnboardingColors } from "./Parts";
-import { MockPanel, useScreen } from "./Screen";
+import { useScreen } from "./Screen";
+import { useSection, useSharedMockFocus } from "./sectionContext";
 import { StepActions, StepLayout } from "./StepLayout";
-import { LITTLE_ARDIA, otherAppsOpenInLittleArdia, RECENT, withDefaultDestination } from "../../lib/linkRouting";
+import { PLATFORM_FEATURES } from "../../lib/platformFeatures";
+import { PLATFORM_TERMS } from "../../lib/platformTerms";
 
 const ICON = require("../../../assets/app-icon.png");
 
-type SystemState = { isDefault: boolean; inDock: boolean; loginEnabled: boolean };
 
 const LINK_CHOICES: ChoiceOption<boolean>[] = [
   { value: true, preview: "links-little", title: "Little Ardia", subtitle: "A small window that's gone when you're done" },
@@ -30,29 +33,33 @@ const LINK_CHOICES: ChoiceOption<boolean>[] = [
 ];
 
 export function HomeStep() {
-  const sub = useOnboarding((s) => s.sub);
+  const { sub } = useSection();
   return sub === 0 ? <DefaultBrowserQuestion /> : <LinksQuestion />;
 }
 
+let applying = false;
+
 function DefaultBrowserQuestion() {
   const extras = useOnboarding((s) => s.extras);
-  const [system, setSystem] = useState<SystemState | null>(null);
+  const redo = useOnboarding((s) => s.redo);
+  const [system, setSystem] = useState<OnboardingSystem | null>(null);
   const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState(false);
   const setDefault = extras.setDefault ?? !backgroundInstance;
-  const trial = extras.trial ?? false;
+  const trial = !redo && PLATFORM_FEATURES.setsDefaultBrowser && (extras.trial ?? false);
   const dock = extras.dock ?? true;
   const login = extras.login ?? system?.loginEnabled ?? false;
   const setExtras = setOnboardingExtras;
 
   useEffect(() => {
-    void Promise.all([isDefaultBrowser(), isInDock(), launchAtLoginStatus()]).then(([isDefault, inDock, login]) =>
-      setSystem({ isDefault, inDock, loginEnabled: login === "enabled" }),
-    );
+    void probeOnboardingSystem({ isDefaultBrowser, isInDock, launchAtLoginStatus }).then(setSystem);
   }, []);
 
   const apply = async () => {
-    if (!system) return;
-    setBusy(true);
+    if (!system || applying) return;
+    applying = true;
+    setPending(true);
+    const slow = setTimeout(() => setBusy(true), onboardingMotion.busyLabelDelay);
     const picked: string[] = [];
     try {
       if (!system.isDefault && (setDefault || trial) && (await setAsDefaultBrowser())) {
@@ -60,10 +67,13 @@ function DefaultBrowserQuestion() {
         picked.push(setDefault ? "Ardia is your default browser" : "A week as your default browser");
       }
       if (login !== system.loginEnabled) await setLaunchAtLogin(login).catch(() => {});
-      if (dock && !system.inDock) await addToDock();
+      if (dock && system.dockAvailable && !system.inDock) await addToDock();
     } finally {
+      clearTimeout(slow);
+      applying = false;
       setBusy(false);
-      confirmAnswer("default", {}, picked);
+      setPending(false);
+      confirmDefaultBrowserAnswer(picked);
     }
   };
 
@@ -78,26 +88,28 @@ function DefaultBrowserQuestion() {
         <StepActions
           continueTitle={busy ? "Setting Up…" : "Continue"}
           disabled={!system || busy}
+          holdForward={pending}
           onContinue={() => void apply()}
-          onSkip={() => skipStep()}
+          onSkip={() => skipStep("question")}
+          holdScroll
         />
       }
-      preview={<SystemPreview isDefault={!!(defaultOn || trying)} dock={!!(system?.inDock || dock)} login={login} />}
+      preview={<SystemPreview isDefault={!!(defaultOn || trying)} dock={!!(system?.inDock || (dock && system?.dockAvailable !== false))} login={login} />}
     >
       <View style={{ gap: space.m }}>
         <OptionCard
           control="check"
           icon="globe"
           title="Set Ardia as default browser"
-          subtitle={system?.isDefault ? "Ardia is already your default browser" : "Open links and web pages in Ardia"}
+          subtitle={system?.isDefault ? "Ardia is already your default browser" : PLATFORM_FEATURES.setsDefaultBrowser ? "Open links and web pages in Ardia" : `Continue opens ${PLATFORM_TERMS.os} Settings, where you choose Ardia`}
           selected={!!defaultOn}
           disabled={!system || system.isDefault}
-          onPress={() => setExtras(defaultOn ? { setDefault: false, trial: true } : { setDefault: true })}
+          onPress={() => setExtras(defaultOn ? { setDefault: false, trial: !redo } : { setDefault: true })}
         />
-        {system && !defaultOn ? (
+        {system && !defaultOn && !redo && PLATFORM_FEATURES.setsDefaultBrowser ? (
           <OptionCard control="check" icon="calendar" title="Try it for seven days" subtitle="We'll check in to make sure you love it." selected={trial} onPress={() => setExtras({ trial: !trial })} />
         ) : null}
-        {system && !system.inDock ? (
+        {system && system.dockAvailable && !system.inDock ? (
           <OptionCard control="check" icon="dock.rectangle" title="Add Ardia to Dock" subtitle="Quick access whenever you need it" selected={dock} onPress={() => setExtras({ dock: !dock })} />
         ) : null}
         <OptionCard control="check" icon="power" title="Open Ardia at login" subtitle="Ready when you sign in" selected={login} onPress={() => setExtras({ login: !login })} />
@@ -107,27 +119,24 @@ function DefaultBrowserQuestion() {
 }
 
 function LinksQuestion() {
-  const { values, mock } = useScreen(["linkRouting"]);
-  const focus = useMockFocus("links");
-  const little = otherAppsOpenInLittleArdia(values.linkRouting);
-  const custom = values.linkRouting.defaultDestination.kind === "profile" || values.linkRouting.defaultDestination.kind === "group";
-  const choose = (v: boolean) => ({ linkRouting: v === little && !custom ? values.linkRouting : withDefaultDestination(values.linkRouting, v ? LITTLE_ARDIA : RECENT) });
+  const { values } = useScreen(["openLinksInLittleArdia"]);
+  const focus = useSharedMockFocus();
+  const little = values.openLinksInLittleArdia;
   return (
     <StepLayout
       pageKey="links"
       title="Where do links from other apps open?"
-      subtitle="From Mail, Slack, Notes and the rest."
+      subtitle={`From ${PLATFORM_TERMS.linkSourceApps} and the rest.`}
       actions={
         <StepActions
           onContinue={() =>
-            confirmAnswer("links", custom ? { linkRouting: values.linkRouting } : choose(little), [little ? "Links from other apps open in Little Ardia" : "Links from other apps open in a tab"])
+            confirmAnswer("links", { openLinksInLittleArdia: little }, [little ? "Links from other apps open in Little Ardia" : "Links from other apps open in a tab"])
           }
-          onSkip={() => skipStep()}
+          onSkip={() => skipStep("question")}
         />
       }
-      preview={<MockPanel settings={mock} focus={focus.focus} />}
     >
-      <ChoiceList<boolean | null> options={LINK_CHOICES} value={custom ? null : little} onChange={(v) => v !== null && setOnboardingDraft(choose(v))} mock={focus} />
+      <ChoiceList options={LINK_CHOICES} value={little} onChange={(v) => setOnboardingDraft({ openLinksInLittleArdia: v })} mock={focus} />
     </StepLayout>
   );
 }
@@ -154,7 +163,7 @@ function SystemPreview({ isDefault, dock, login }: { isDefault: boolean; dock: b
       <Image source={ICON} style={{ width: 132, height: 132 }} />
       <View style={{ gap: space.m, alignItems: "center" }}>
         {chip(isDefault, "globe", "Default browser")}
-        {chip(dock, "dock.rectangle", "In your Dock")}
+        {PLATFORM_FEATURES.dock ? chip(dock, "dock.rectangle", "In your Dock") : null}
         {chip(login, "power", "Opens at login")}
       </View>
     </View>

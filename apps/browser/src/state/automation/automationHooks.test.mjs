@@ -17,6 +17,11 @@ const S = () => useBrowser.getState();
 after(() => S().updateSettings({ cliControl: false }));
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (check) => {
+  for (let i = 0; i < 400 && !check(); i++) await wait(5);
+  assert.ok(check(), "it settled");
+};
+const tabAt = (url) => Object.values(S().tabs).find((t) => t.url === url);
 let nextId = 0;
 let nextConnection = 500;
 
@@ -142,6 +147,28 @@ test("store events: pins, moves, media, splits, crashes and page errors once per
   const error = eventsFor(conn, from).find((e) => e.event === "page.error");
   assert.deepEqual([error.data.url, error.data.status], ["https://a.example/missing", 404]);
   usePages.setState({ pages: {} });
+  stub.emitControlClose(conn);
+});
+
+test("media events reach every tab that shows a playing page, its frozen copies included", async () => {
+  fresh();
+  await controlOn();
+  const conn = ++nextConnection;
+  call("subscribe", { events: ["media.started", "media.stopped"] }, conn);
+  const a = S().createWindow({ url: "https://a.example/" });
+  const song = S().newTab(a, { url: "https://music.example/" });
+  S().newTab(a, { url: "https://other.example/" });
+  S().updateSettings({ shareTabsAcrossWindows: true });
+  const b = S().createWindow({ url: "https://b.example/" });
+  const copy = Object.values(S().tabs).find((t) => t.windowId === b && t.pinKey === song).id;
+  useBrowser.setState((x) => ({ tabs: { ...x.tabs, [copy]: { ...x.tabs[copy], page: { kind: "frozen", holderId: song } } } }));
+  assert.equal(S().tabs[copy].page.holderId, song, "the copy is frozen on the playing tab");
+  const from = stub.controlSocket.broadcasts.length;
+  S().updateLive(song, { playingAudio: true });
+  S().updateLive(song, { playingAudio: false });
+  await wait(150);
+  const seen = eventsFor(conn, from).map((e) => `${e.event} ${e.data.tabId === copy ? "copy" : e.data.tabId === song ? "holder" : e.data.tabId}`);
+  assert.deepEqual(seen.sort(), ["media.started copy", "media.started holder", "media.stopped copy", "media.stopped holder"]);
   stub.emitControlClose(conn);
 });
 
@@ -444,7 +471,7 @@ test("an explicit tab target runs before Peek and the command panel, and a missi
   S().openPanel(w, "");
   assert.deepEqual(call("run", { command: "closeTab", tab: background }, conn).result, { ok: true });
   assert.equal(S().tabs[background], undefined);
-  assert.equal(S().peeks[w]?.tabId, peek);
+  assert.equal(S().peeks[shown]?.tabId, peek);
   assert.equal(S().windowUi[w].panel.open, true);
   assert.equal(call("run", { command: "closeTab", tab: background }, conn).error.code, "no_window");
   assert.equal(call("run", { command: "closeTab", tab: peek }, conn).error.code, "no_window");
@@ -455,18 +482,18 @@ test("an explicit tab target runs before Peek and the command panel, and a missi
   assert.equal(S().tabs[shown].pin, null);
 });
 
-test("a link from another app that a hook rewrote opens at the default destination, past the routes", async () => {
+test("a link from another app that a hook rewrote opens where the Little Ardia switch says, past the routes", async () => {
   fresh([
     { name: "strip", on: "tab.opening", match: "https://github.com/*", rewrite: [{ match: "https://github.com/*", to: "{origin}{path}" }] },
     { name: "drop-ads", on: "link.opening", match: "https://ads.example/*", drop: true },
   ]);
   await controlOn();
   const work = S().createProfile({ name: "Work" });
-  S().updateSettings({ linkRouting: { routes: [{ id: "gh", match: "contains", pattern: "github.com", destination: { kind: "profile", profileId: work } }], defaultDestination: { kind: "recent" } } });
+  S().updateSettings({ openLinksInLittleArdia: false, linkRouting: { routes: [{ id: "gh", match: "contains", pattern: "github.com", destination: { kind: "profile", profileId: work } }], defaultDestination: { kind: "little" } } });
   const w = S().createWindow({ url: "https://a.example/" });
   const personal = S().windows[w].profileId;
   openExternalUrls(["https://github.com/a?utm=1"], undefined, { bundleId: "com.apple.mail", appName: "Mail" });
-  await wait(20);
+  await until(() => !!tabAt("https://github.com/a"));
   const opened = Object.values(S().tabs).find((t) => t.url === "https://github.com/a");
   assert.deepEqual([opened?.windowId, opened?.profileId], [w, personal]);
 });
@@ -478,22 +505,22 @@ test("a batch of links from another app places each one against the profile used
   const w = S().createWindow({ url: "https://a.example/" });
   const personal = S().windows[w].profileId;
   openExternalUrls(["https://github.com/b", "https://plain.example/"]);
-  await wait(20);
+  await until(() => !!tabAt("https://github.com/b") && !!tabAt("https://plain.example/"));
   const profileOf = (url) => Object.values(S().tabs).find((t) => t.url === url)?.profileId;
   assert.deepEqual([profileOf("https://github.com/b"), profileOf("https://plain.example/")], [work, personal]);
 });
 
-test("a batch from another app opens an explicit Little Ardia route in Little Ardia; the rest open as tabs", async () => {
+test("a batch from another app opens an explicit Little Ardia route in Little Ardia; with the switch off the rest open as tabs", async () => {
   fresh();
   const work = S().createProfile({ name: "Work" });
   const routes = [
     { id: "gh", match: "contains", pattern: "github.com", destination: { kind: "profile", profileId: work } },
     { id: "chat", match: "contains", pattern: "chat.example", destination: { kind: "little" } },
   ];
-  S().updateSettings({ linkRouting: { routes, defaultDestination: { kind: "little" } } });
+  S().updateSettings({ openLinksInLittleArdia: false, linkRouting: { routes, defaultDestination: { kind: "little" } } });
   S().createWindow({ url: "https://a.example/" });
   openExternalUrls(["https://github.com/c", "https://chat.example/room", "https://plain.example/"]);
-  await wait(20);
+  await until(() => ["https://github.com/c", "https://chat.example/room", "https://plain.example/"].every(tabAt));
   const windowOf = (url) => S().windows[Object.values(S().tabs).find((t) => t.url === url)?.windowId]?.kind;
   assert.deepEqual(["https://github.com/c", "https://chat.example/room", "https://plain.example/"].map(windowOf), ["main", "small", "main"]);
 });

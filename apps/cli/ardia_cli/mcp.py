@@ -3,12 +3,16 @@ import json
 import os
 import socket
 import stat
+import struct
 import sys
 from pathlib import Path
 
-from ardia_cli.control import Unreachable, check_socket, peer_uid
 from ardia_cli.mcp_identity import identity_for
 
+SUN_PATH_MAX = 103
+SOL_LOCAL = 0
+LOCAL_PEERCRED = 0x001
+XUCRED_SIZE = 76
 LIMIT = 1048576
 RESPONSE_LIMIT = 4 * 1024 * 1024
 TOOLS = {
@@ -26,6 +30,34 @@ TOOLS = {
     "navigate": ("Navigate an approved tab to an HTTP/HTTPS page.", {"tab": {"type": "string"}, "destination": {"type": "string"}}, ["tab", "destination"], "navigate"),
     "evaluate_script": ("Run JavaScript in the approved page with separate scripts permission. Use return for a result. Work started by a script may continue after revocation.", {"tab": {"type": "string"}, "snapshot": {"type": "string"}, "script": {"type": "string", "maxLength": 16000}}, ["tab", "snapshot", "script"], "script"),
 }
+
+
+class Unreachable(Exception):
+    pass
+
+
+def check_socket(path):
+    size = len(os.fsencode(str(path)))
+    if size > SUN_PATH_MAX:
+        raise Unreachable(f"the agent socket path is {size} bytes, over the {SUN_PATH_MAX} a Unix socket allows: {path}")
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise Unreachable(f"{path.name}: {error.strerror}") from None
+    if not stat.S_ISSOCK(info.st_mode):
+        raise Unreachable(f"{path.name} isn't a socket")
+    if info.st_uid != os.getuid():
+        raise Unreachable(f"{path.name} belongs to another user")
+
+
+def peer_uid(sock):
+    try:
+        raw = sock.getsockopt(SOL_LOCAL, LOCAL_PEERCRED, XUCRED_SIZE)
+    except OSError:
+        return None
+    if len(raw) < 8:
+        return None
+    return struct.unpack_from("=II", raw)[1]
 
 
 class Browser:

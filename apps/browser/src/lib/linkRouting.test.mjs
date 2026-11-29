@@ -104,27 +104,26 @@ test("moving a route swaps it with its neighbour and stops at the ends", () => {
 
 const { useBrowser } = await import("../state/browser/store.ts");
 const { pageLinkRoutes } = await import("../state/linkRouting/placement.ts");
-const { sessionWithLinkRouting } = await import("../state/settings/settings.ts");
+const { parseSession, SESSION_VERSION } = await import("../state/session/savedSession.ts");
 const S = () => useBrowser.getState();
 
-test("the old Little Ardia switch migrates: off becomes a Most Recent default, on or missing stays Little Ardia, a saved routing wins", () => {
-  const off = sessionWithLinkRouting({ settings: { openLinksInLittleArdia: false, appearance: "dark" }, settingsMeta: { chosen: ["openLinksInLittleArdia", "appearance"], inferred: ["openLinksInLittleArdia"] } });
-  assert.deepEqual(off.settings, { appearance: "dark", linkRouting: { routes: [], defaultDestination: RECENT } });
-  assert.deepEqual(off.settingsMeta, { chosen: ["appearance", "linkRouting"], inferred: [] });
+const forkSession = (settings, settingsMeta) => JSON.stringify({ version: SESSION_VERSION, settings, settingsMeta, windows: [], windowOrder: [], tabs: [], groups: [], splits: [], closedTabs: [], closedWindows: [] });
 
-  const on = sessionWithLinkRouting({ settings: { openLinksInLittleArdia: true }, settingsMeta: { chosen: ["openLinksInLittleArdia"], inferred: [] } });
-  assert.deepEqual(on.settings, {});
-  assert.deepEqual(on.settingsMeta, { chosen: ["linkRouting"], inferred: [] });
-  S().hydrate({ settings: on.settings, settingsMeta: on.settingsMeta });
-  assert.deepEqual(S().settings.linkRouting, DEFAULT_LINK_ROUTING);
-
-  const untouched = { settings: { appearance: "dark" }, settingsMeta: { chosen: [], inferred: [] } };
-  assert.equal(sessionWithLinkRouting(untouched), untouched);
-
+test("an Ardia Fork session keeps its routes: a non-Little Ardia default turns the Little Ardia switch off, untouched unread counts take the new default, and a saved switch wins", () => {
   const saved = { routes: [route("a", "contains", "x.com", { kind: "profile", profileId: "default" })], defaultDestination: RECENT };
-  const both = sessionWithLinkRouting({ settings: { openLinksInLittleArdia: true, linkRouting: { ...saved, routes: [...saved.routes, { id: "broken" }] } }, settingsMeta: { chosen: ["linkRouting"], inferred: [] } });
-  assert.deepEqual(both.settings, { linkRouting: saved });
-  assert.deepEqual(both.settingsMeta, { chosen: ["linkRouting"], inferred: [] });
+  const recent = parseSession(forkSession({ appearance: "dark", showUnreadCounts: true, linkRouting: saved }, { chosen: ["appearance", "linkRouting"], inferred: [] }));
+  assert.deepEqual(recent.settings, { appearance: "dark", linkRouting: saved, openLinksInLittleArdia: false });
+  assert.deepEqual(recent.settingsMeta, { chosen: ["appearance", "linkRouting", "openLinksInLittleArdia"], inferred: [] });
+
+  const little = parseSession(forkSession({ showUnreadCounts: true, linkRouting: DEFAULT_LINK_ROUTING }, { chosen: ["showUnreadCounts"], inferred: [] }));
+  assert.deepEqual(little.settings, { showUnreadCounts: true, linkRouting: DEFAULT_LINK_ROUTING });
+  assert.deepEqual(little.settingsMeta, { chosen: ["showUnreadCounts"], inferred: [] });
+  S().hydrate({ settings: little.settings, settingsMeta: little.settingsMeta });
+  assert.equal(S().settings.openLinksInLittleArdia, true);
+
+  const merged = parseSession(forkSession({ openLinksInLittleArdia: true, showUnreadCounts: true, linkRouting: saved }, { chosen: [], inferred: [] }));
+  assert.deepEqual(merged.settings, { openLinksInLittleArdia: true, showUnreadCounts: true, linkRouting: saved });
+  assert.deepEqual(parseSession(JSON.stringify({ version: SESSION_VERSION, settings: recent.settings, settingsMeta: recent.settingsMeta })).settings, recent.settings);
 });
 
 test("pages get the routes they can match on their own: patterns normalized, destinations reduced to a profile or none, dead routes left out", () => {
@@ -194,7 +193,8 @@ test("routes the page bridge refuses are sent again, later each time, until it t
     settings: { linkRouting: { routes: [route("a", "contains", "github.com", work)], defaultDestination: RECENT } },
   });
   startLinkRouting();
-  await new Promise((resolve) => setTimeout(resolve, 900));
+  const settled = () => stub.pageLinkRoutes.failNext === 0 && JSON.stringify(stub.pageLinkRoutes.sent.at(-1)) === JSON.stringify([{ match: "contains", pattern: "github.com", profile: "work" }]);
+  for (let i = 0; i < 300 && !settled(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(stub.pageLinkRoutes.failNext, 0);
   assert.deepEqual(stub.pageLinkRoutes.sent.at(-1), [{ match: "contains", pattern: "github.com", profile: "work" }]);
 });

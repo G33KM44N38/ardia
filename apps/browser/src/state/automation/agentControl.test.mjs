@@ -187,3 +187,27 @@ test("enumeration snapshots each authorized profile before checking the next", a
     assert.ok(!result.result.some(t => t.url === "https://replacement.example/"));
   } finally { agentSocket.beforeAccess = null; }
 });
+
+test("navigate and open_tab forward the agent's address unchanged, even where the runtime URL rewrites href", async () => {
+  await fresh();
+  const w = useBrowser.getState().createWindow({ url: "https://allowed.example/" });
+  const tab = Object.values(useBrowser.getState().tabs).find(t => t.windowId === w).id;
+  await request("connect");
+  await approveAgent(1, ["default"], true, false);
+  const pages = [];
+  const before = { engine: globalThis.acTestCliEngine, URL: globalThis.URL };
+  const WebURL = globalThis.URL;
+  globalThis.URL = class ReactNativeURL extends WebURL { get href() { return super.href.endsWith("/") ? super.href : super.href + "/"; } };
+  globalThis.acTestCliEngine = (name, args) => name === "agentPage" ? (pages.push(args), { ok: true }) : before.engine?.(name, args);
+  try {
+    assert.ok((await request("navigate", { tab, destination: "https://allowed.example/large" })).result);
+    assert.deepEqual(pages.map(p => p.destination), ["https://allowed.example/large"]);
+    const opened = (await request("open_tab", { profile: "default", url: "https://allowed.example/opened" })).result.tab;
+    assert.equal(useBrowser.getState().tabs[opened].url, "https://allowed.example/opened");
+    for (const destination of ["https://allowed.example/a b", "https://allowed.example\\@evil.example/", "https://allowed.example/\tx", "https://allowed.éxample/", "https:///allowed.example/", "https:allowed.example/"]) assert.ok((await request("navigate", { tab, destination })).error, destination);
+    assert.equal(pages.length, 1);
+  } finally {
+    globalThis.URL = before.URL;
+    globalThis.acTestCliEngine = before.engine;
+  }
+});

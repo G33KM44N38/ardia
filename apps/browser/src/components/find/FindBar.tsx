@@ -2,12 +2,12 @@ import { useShortcutHint, withShortcut } from "../../state/commands/commandShort
 import { claimFocusTag, findFocus } from "../../state/focus/focusClaims";
 import { useEffect, useRef, useState } from "react";
 import { Animated, findNodeHandle, TextInput, View } from "react-native";
-import { useTheme } from "../ui/theme";
+import { caretColor, useTheme } from "../ui/theme";
 import { webviews } from "../../state/tabs/webviewHandles";
 import { useFind, useTab } from "../../state/browser/hooks";
 import { currentTab } from "../../state/browser/current";
 import { setFind as setTabFind } from "../../state/windows/actions";
-import { closeFind, findStep, takeFindFocusRequest } from "../../state/find/actions";
+import { closeFind, findStep, noteFind, submitRepeatsKey, takeFindFocusRequest } from "../../state/find/actions";
 import type { FindState } from "../../state/browser/types";
 import { Button, Divider, font, Panel, radius, shadow, space, Symbol, Text } from "../ui";
 import { replaceInField } from "../../state/site/selection";
@@ -48,8 +48,10 @@ function FindBarPanel({ tabId, find }: { tabId: string; find: FindState }) {
   }, [find.focusRequest]);
 
   const setFind = (patch: Partial<FindState>) => setTabFind(tabId, patch);
+  const enterAt = useRef(0);
   const run = (backwards: boolean, query = find.query, findNext = true) => {
     if (!query) setFind({ count: null, active: 0 });
+    if (findNext && query) noteFind("stepped");
     void webviews.get(tabId)?.find(query, !backwards, findNext);
   };
   const close = () => closeFind(tabId);
@@ -93,13 +95,19 @@ function FindBarPanel({ tabId, find }: { tabId: string; find: FindState }) {
             placeholder="Find on Page"
             placeholderTextColor={theme.placeholder}
             selectionColor={theme.selection}
+            cursorColor={caretColor(theme, "panel")}
             enableFocusRing={false}
-            onSubmitEditing={() => run(false)}
+            onSubmitEditing={() => {
+              if (!submitRepeatsKey(enterAt.current, Date.now())) run(false);
+            }}
             keyDownEvents={FIND_KEYS}
             onKeyDown={(e) => {
               const { key, shiftKey, ctrlKey, metaKey } = e.nativeEvent;
               if (key === "Escape") close();
-              else if (key === "Enter" && !ctrlKey && !metaKey) run(!!shiftKey);
+              else if (key === "Enter" && !ctrlKey && !metaKey) {
+                enterAt.current = Date.now();
+                run(!!shiftKey);
+              }
             }}
             style={{ flex: 1, ...font.title, color: theme.textPrimary, paddingVertical: 0 }}
           />
@@ -133,6 +141,7 @@ function FindBarPanel({ tabId, find }: { tabId: string; find: FindState }) {
               placeholder="Replace"
               placeholderTextColor={theme.placeholder}
               selectionColor={theme.selection}
+              cursorColor={caretColor(theme, "panel")}
               enableFocusRing={false}
               onSubmitEditing={() => void replace(false)}
               keyDownEvents={[{ key: "Escape" }]}
