@@ -272,6 +272,8 @@ static NSString *LinkKeyAction(NSString *key) {
   for (NSString *frameId in [ScriptFramesOf(_tab) copy]) [self callFrame:frameId kind:@"routeConfig" json:json];
 }
 
+namespace ardia_web_view {
+
 NSDictionary<NSString *, NSString *> *RoutedLinkRequest(NSDictionary *dict) {
   NSString *url = Field<NSString>(dict, @"url");
   if (!IsWebAddress(url)) return nil;
@@ -279,6 +281,8 @@ NSDictionary<NSString *, NSString *> *RoutedLinkRequest(NSDictionary *dict) {
   if (![@[ @"foreground", @"background", @"window" ] containsObject:claimed ?: @""]) claimed = @"foreground";
   NSString *opens = [Text(dict, @"opens", 8) isEqualToString:@"tab"] ? @"tab" : @"page";
   return @{@"url" : url, @"how" : claimed, @"opens" : opens};
+}
+
 }
 
 - (void)routeLink:(NSDictionary *)dict {

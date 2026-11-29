@@ -18,6 +18,10 @@ const NSUInteger kNewTabLinksKept = 4;
 const int kNewTabLinkTries = 8;
 const CFTimeInterval kHiddenNewTabLinkSeconds = 1;
 
+}
+
+namespace ardia_web_view {
+
 BOOL IsWebAddress(NSString *url) {
   if (![url isKindOfClass:NSString.class] || !url.length || url.length > 8192) return NO;
   NSMutableCharacterSet *refused = [NSMutableCharacterSet whitespaceAndNewlineCharacterSet];
@@ -29,6 +33,10 @@ BOOL IsWebAddress(NSString *url) {
   NSURL *parsed = [NSURL URLWithString:url];
   return parsed.host.length > 0 && !parsed.user && !parsed.password;
 }
+
+}
+
+namespace {
 
 BOOL IsBlankAddress(NSString *url) {
   return !url.length || [url isEqualToString:@"about:blank"];
