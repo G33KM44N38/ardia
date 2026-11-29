@@ -19,6 +19,7 @@ struct ControlOutput {
     var ticket = 0
   }
 
+  let maxReply: Int
   private var chunks: [Chunk] = []
   private var headStarted = false
   private var offset = 0
@@ -30,6 +31,10 @@ struct ControlOutput {
   private(set) var dropped = 0
   private var finished: [Int] = []
 
+  init(maxReply: Int = Self.maxLine) {
+    self.maxReply = maxReply
+  }
+
   var isEmpty: Bool { chunks.isEmpty }
   var midLine: Bool { headStarted && headWritten > 0 }
   var waitingTickets: [Int] { chunks.map(\.ticket).filter { $0 > 0 } }
@@ -40,7 +45,7 @@ struct ControlOutput {
   }
 
   mutating func addReply(_ data: Data, ticket: Int) -> Bool {
-    addKept(Chunk(data: Self.fittedReply(data), kind: .reply, ticket: ticket))
+    addKept(Chunk(data: Self.fittedReply(data, maxReply: maxReply), kind: .reply, ticket: ticket))
   }
 
   mutating func addKept(_ data: Data) -> Bool {
@@ -210,9 +215,9 @@ struct ControlOutput {
     return marked
   }
 
-  static func fittedReply(_ data: Data) -> Data {
-    guard data.count > maxLine else { return data }
-    let message = "The reply would be over 1 MiB, the most a line can carry; ask for less."
+  static func fittedReply(_ data: Data, maxReply: Int = maxLine) -> Data {
+    guard data.count > maxReply else { return data }
+    let message = "The reply would be over \(maxReply / 1_048_576) MiB, the most a line can carry; ask for less."
     let parsed = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? [String: Any]
     let reply: [String: Any] = ["id": echoedId(parsed?["id"]), "error": ["code": "failed", "message": message]]
     var line = (try? JSONSerialization.data(withJSONObject: reply)) ?? Data("{\"id\":null,\"error\":{\"code\":\"failed\",\"message\":\"\(message)\"}}".utf8)

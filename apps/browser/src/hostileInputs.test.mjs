@@ -1484,7 +1484,7 @@ test("agent socket: every hostile value reaches a tab or the page engine only as
       if (tabsBefore.has(t.id)) continue;
       const url = new URL(t.url);
       assert.ok(["http:", "https:"].includes(url.protocol) && url.hostname && !url.username && !url.password, `a tab opened only at a web address: ${show(t.url)}`);
-      assert.equal(t.url, url.href, `a tab opened only at a normalized address: ${show(t.url)}`);
+      assert.match(t.url, /^https?:\/\/[\x21-\x2e\x30-\x5b\x5d-\x7e][\x21-\x5b\x5d-\x7e]*$/i, `a tab opened only at a scheme://host address with no whitespace, control, backslash or non-ASCII character: ${show(t.url)}`);
     }
     assert.ok(S().tabs[tab] && S().tabs[control], "no hostile close_tab closed a tab");
     const base = ["connection", "authorization", "stableProfile", "generation", "profile", "tab", "url", "operation"];
@@ -1499,7 +1499,8 @@ test("agent socket: every hostile value reaches a tab or the page engine only as
       assert.equal(page.profile, engineProfile(S(), "default"), where);
       if (page.destination !== undefined) {
         const url = new URL(page.destination);
-        assert.ok(["http:", "https:"].includes(url.protocol) && url.hostname && !url.username && !url.password && url.href === page.destination, where);
+        assert.ok(["http:", "https:"].includes(url.protocol) && url.hostname && !url.username && !url.password, where);
+        assert.match(page.destination, /^https?:\/\/[\x21-\x2e\x30-\x5b\x5d-\x7e][\x21-\x5b\x5d-\x7e]*$/i, where);
       }
       if (page.snapshot !== undefined) assert.ok(typeof page.snapshot === "string" && page.snapshot.length <= 80, where);
       if (page.ref !== undefined) assert.match(page.ref, /^\d{1,3}$/, where);

@@ -6,6 +6,8 @@
 	<string></string>
 	<key>ACFeedbackURL</key>
 	<string>https://github.com/ardia-browser/ardia/issues/new?body=%s</string>
+	<key>ACPersonalRoutingBuild</key>
+	<true/>
 	<key>ACReleaseNotesURL</key>
 	<string>https://ardia.dev/release-notes</string>
 	<key>ACUpdateChannel</key>
@@ -16,8 +18,6 @@
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
 	<string>Ardia Fork</string>
-	<key>ACPersonalRoutingBuild</key>
-	<true/>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

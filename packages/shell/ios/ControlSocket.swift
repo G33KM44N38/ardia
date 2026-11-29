@@ -106,6 +106,7 @@ final class ControlSocket {
     if let data = try? JSONSerialization.data(withJSONObject: body), let line = String(data: data, encoding: .utf8) { connections[connection]?.reply(Self.framed(line), ticket: 0) }
   }
   static let maxConnections = 16
+  static let maxAgentReply = 4 * 1_048_576
   static let maxPathBytes = 103
   static let acceptsPerCallback = 8
   static let maxResolving = 8
@@ -549,7 +550,8 @@ final class ControlSocket {
         guard let self, self.connections[connection.id] != nil, self.peerFinished.insert(connection.id).inserted else { return }
         self.sink?.send("onClose", ["connection": connection.id])
       },
-      mayWrite: { [weak self] connection in self?.mayWrite(connection) ?? false })
+      mayWrite: { [weak self] connection in self?.mayWrite(connection) ?? false },
+      maxReply: isAgents ? Self.maxAgentReply : ControlOutput.maxLine)
     connections[id] = connection
     if let key {
       approvalKeys[id] = key

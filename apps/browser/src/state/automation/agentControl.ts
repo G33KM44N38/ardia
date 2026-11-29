@@ -19,11 +19,12 @@ const closed = new Set<number>();
 const grantConsent = new Map<number, ConsentToken | null>();
 const session = (connection: number) => useAgentControl.getState().sessions.find(s => s.connection === connection && s.generation === generation);
 const profilesOf = () => Object.values(useBrowser.getState().profiles).filter(p => !p.id.startsWith("incognito"));
-const webAddress = (value: unknown) => {
-  if (typeof value !== "string" || value.length > 8192) return null;
-  try { const url = new URL(value); return ["http:", "https:"].includes(url.protocol) && !!url.hostname && !url.username && !url.password && url.href.length <= 8192 ? url.href : null; } catch { return null; }
+const isWebAddress = (value: unknown): value is string => {
+  if (typeof value !== "string" || value.length > 8192) return false;
+  try { const url = new URL(value); return ["http:", "https:"].includes(url.protocol) && !!url.hostname && !url.username && !url.password; } catch { return false; }
 };
-const safeURL = (value: unknown) => webAddress(value) !== null;
+const UNAMBIGUOUS_ADDRESS = /^https?:\/\/[\x21-\x2e\x30-\x5b\x5d-\x7e][\x21-\x5b\x5d-\x7e]*$/i;
+const webAddress = (value: unknown) => isWebAddress(value) && UNAMBIGUOUS_ADDRESS.test(value) ? value : null;
 const OPERATION_FIELDS: Record<string, string[]> = { snapshot: [], screenshot: [], navigate: [], script: ["snapshot", "script"], click: ["snapshot", "ref"], fill: ["snapshot", "ref", "text"], press_key: ["snapshot", "ref", "key"], scroll: ["snapshot", "delta"] };
 const error = (message: string) => ({ error: { code: "refused", message } });
 const reply = (connection: number, id: unknown, result: unknown) => replyToAgent(connection, JSON.stringify({ id, ...result as object }));
@@ -103,7 +104,7 @@ async function checkAuthority(agent: AgentSession, profile: string, operation: s
 function tabFor(agent: AgentSession, id: unknown) {
   const state = useBrowser.getState();
   const tab = typeof id === "string" ? state.tabs[id] : undefined;
-  if (!tab || !agent.profiles.includes(tab.profileId) || !isEligibleTab(state, tab.id) || !safeURL(tab.url)) throw new Error("Tab unavailable or outside approved profiles");
+  if (!tab || !agent.profiles.includes(tab.profileId) || !isEligibleTab(state, tab.id) || !isWebAddress(tab.url)) throw new Error("Tab unavailable or outside approved profiles");
   return tab;
 }
 
@@ -158,7 +159,7 @@ async function dispatch(connection: number, method: string, params: Record<strin
   if (!fields) throw new Error("Unknown agent tool");
   if (!["snapshot", "screenshot"].includes(method) && !agent.actions) throw new Error("Actions were not approved");
   if (method === "script" && (!agent.scripts || typeof params.script !== "string" || params.script.length > 16000)) throw new Error("Page scripts were not approved");
-  if (method === "navigate" && !safeURL(params.destination)) throw new Error("Only HTTP and HTTPS destinations are allowed");
+  if (method === "navigate" && !webAddress(params.destination)) throw new Error("Only HTTP and HTTPS destinations are allowed");
   if (["click", "fill", "press_key", "scroll", "script"].includes(method) && (typeof params.snapshot !== "string" || params.snapshot.length > 80)) throw new Error("Take a fresh snapshot first");
   if (["click", "fill", "press_key"].includes(method) && (typeof params.ref !== "string" || !/^\d{1,3}$/.test(params.ref))) throw new Error("Use an element ref from the snapshot");
   if (method === "fill" && (typeof params.text !== "string" || params.text.length > 16000)) throw new Error("Text too long");

@@ -23,7 +23,8 @@ final class ControlConnection {
   private var writeArmed = false
   private var openSources = 0
   private var input: [UInt8] = []
-  private var output = ControlOutput()
+  private let maxReply: Int
+  private var output: ControlOutput
   private var pendingRequests = 0
   private var deadline: DispatchWorkItem?
   private(set) var closed = false
@@ -36,8 +37,11 @@ final class ControlConnection {
     id: Int, fd: Int32, queue: DispatchQueue, onLine: @escaping (ControlConnection, String) -> Void,
     onClose: @escaping (ControlConnection) -> Void, onWritten: @escaping ([Int]) -> Void,
     onPeerFinished: @escaping (ControlConnection) -> Void = { _ in },
-    mayWrite: @escaping (ControlConnection) -> Bool = { _ in true }
+    mayWrite: @escaping (ControlConnection) -> Bool = { _ in true },
+    maxReply: Int = ControlOutput.maxLine
   ) {
+    self.maxReply = maxReply
+    self.output = ControlOutput(maxReply: maxReply)
     self.id = id
     self.fd = fd
     self.queue = queue
@@ -112,7 +116,7 @@ final class ControlConnection {
     }
     stopReading()
     let unwritten = output.takeFinishedTickets() + output.waitingTickets
-    output = ControlOutput()
+    output = ControlOutput(maxReply: maxReply)
     input = []
     announce()
     report(unwritten)
